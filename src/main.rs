@@ -1316,10 +1316,59 @@ fn history_meta(f: &HistFile) -> (String, String) {
             break;
         }
     }
+    // Long sessions can open with many title/snapshot records, pushing the first cwd past the head:
+    // look further, cheaply (memmem per chunk, parse only the line that has it).
+    if cwds.is_empty() && head.len() as u64 >= HEAD as u64 {
+        if let Some(c) = cwd_beyond(&file, complete as u64, f.len) {
+            cwds.push(c);
+        }
+    }
     // Claude finds a session by the folder it was started in: prefer the cwd that encodes to the
     // transcript's project folder.
     let cwd = cwds.iter().find(|c| encode_project(c) == dir_name).or(cwds.first()).cloned().unwrap_or_default();
     (cwd, title.or(first_user).unwrap_or_else(fallback))
+}
+
+/// The first non-empty `cwd` at or after byte `from`, scanning at most 64 MiB in 4 MiB windows.
+/// Windows overlap by 64 KiB so a key split across a boundary is still found; the line holding a
+/// hit is read whole (bounded at 8 MiB) and parsed.
+fn cwd_beyond(file: &File, from: u64, len: u64) -> Option<String> {
+    const WIN: u64 = 4 << 20;
+    const OVERLAP: u64 = 64 << 10;
+    const LIMIT: u64 = 64 << 20;
+    const MAX_LINE: u64 = 8 << 20;
+    let stop = len.min(from.saturating_add(LIMIT));
+    let mut pos = from;
+    while pos < stop {
+        let n = WIN.min(stop - pos);
+        let mut buf = Vec::new();
+        read_more(file, &mut buf, pos, n as usize).ok()?;
+        if buf.is_empty() {
+            return None;
+        }
+        let mut off = 0;
+        while let Some(i) = memmem::find(&buf[off..], b"\"cwd\":") {
+            let hit = off + i;
+            // line bounds: back to the previous '\n' in this window, forward from the file
+            let ls = memrchr(b'\n', &buf[..hit]).map_or(pos, |j| pos + j as u64 + 1);
+            let mut line = Vec::new();
+            read_more(file, &mut line, ls, MAX_LINE.min(len - ls) as usize).ok()?;
+            if let Some(e) = memchr::memchr(b'\n', &line) {
+                line.truncate(e);
+            }
+            if let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(&line) {
+                if let Some(c) = rec.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()) {
+                    return Some(c.to_string());
+                }
+            }
+            off = hit + 6;
+        }
+        if pos + n >= stop {
+            break;
+        }
+        pos += n - OVERLAP.min(n);
+    }
+    None
 }
 
 /// Search the closed Claude sessions of this machine, newest first, until `opts.max` matching
