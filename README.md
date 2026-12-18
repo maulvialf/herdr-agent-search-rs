@@ -12,11 +12,66 @@ binary, `agent-search`, written in Rust.
 
 ![search](docs/search.png)
 
+### Query syntax
+
+The query works like [fzf](https://github.com/junegunn/fzf)'s: several words find agents and
+sessions that mention **any** of them, and the ones that match more words come first. The binary
+parses the query; `main.js` has a small copy of the parser for the agent-name filter and for
+highlighting.
+
+| Query | Matches |
+|---|---|
+| `ai workflow` | anything with `ai` **or** `workflow` (both words rank first) |
+| `ai \| workflow` | the same (`\|` alone is an OR, for fzf habits) |
+| `"ai workflow"` | the literal phrase `ai workflow` (what every query meant before) |
+| `!draft` | drops every agent/session that has `draft` anywhere in its searched text |
+| `'cat` | `cat` as a whole word: `cat`, `Cat-like`, not `concatenate` |
+| `!'cat`, `'"a b"`, `!"a b"` | the prefixes combine: `!` first, then `'`, then a quoted phrase |
+
+- Each term is a case-insensitive literal substring (Unicode lowercasing), searched in the same
+  fields as before: message text, tool input, tool output. Word boundaries for `'term` are
+  non-alphanumeric characters (`char::is_alphanumeric`, Unicode-aware) and the start or end of
+  the text.
+- Words are split at whitespace. A token that starts with `"` runs to the next `"` that is followed
+  by whitespace or the end of the query, so a phrase can hold spaces and quotes
+  (`"say "hi""`). A `"` anywhere else, or without such a closing quote, is a literal character, and
+  so is `\`.
+- One-character words are ignored unless quoted or `'`-prefixed (`"a"`, `'a`). If nothing is left
+  (for example `a b`), the whole query is one literal term. The popup still needs 2+ characters.
+- A query with only `!terms` matches nothing. At most 16 positive and 16 negative terms are used.
+- A one-word query without operators gives exactly the same matches, hit counts and snippets as
+  before; only the order of the results changes (ranking instead of recency).
+- The prefilter is per term: a raw line is parsed when any positive **or** negative term's
+  prefilter hits, so a `!term` also sees lines that hold no positive term.
+
+### Ranking
+
+Each live agent and each closed session gets a `score`:
+
+```
+score = 10000 × coverage
+      + min(9000, Σ over matched terms of 100 × ln(1 + weighted hits of the term))
+      + 10 × 0.5^(age in days / 7)
+```
+
+- **coverage**: how many distinct positive terms matched (the dominant key: sessions with all
+  terms come first).
+- **weighted hits**: each hit counts `place × boundary`. Place: your own messages 3, the session
+  title 3 (history only, once per term), the agent's text 2, tool input and output 1. Boundary:
+  whole word 2, start of a word 1, inside a word 0.25 (so `ai` in "said" counts far less than
+  "AI").
+- **recency**: a weak tie-break with a 7-day half-life, from the newest matching message (live
+  agents) or the transcript's modification time (history).
+- Order: score, then recency, then address / session id. `count` stays the total number of term
+  hits (title hits are not counted). Snippets: the best 3 per agent or session, by the number of
+  distinct terms in the message, then newest.
+
 ### History: closed Claude Code sessions
 
 Below the live agents, the popup lists **History**: closed Claude Code sessions on the Mac that
 runs the Herdr app whose transcript holds the query. Each row shows the project folder, the session
-title, the hit count, how long ago the session was last written, and the newest matching message.
+title, how many of the query's words it matched (for 2+ words), the hit count, how long ago the
+session was last written, and its best matching message.
 Enter (or a click) opens a **new space** named after the project folder, in the session's original
 folder, running `claude --resume <session-id>`. The command is the `run` argv that Herdr's
 `knownAgents()` reports for Claude Code (falls back to `claude`), plus `--resume <id>`. Claude finds
@@ -28,14 +83,17 @@ a session by the folder it was started in, so a session whose folder was deleted
 - Sessions that are still running are left out: those of live Herdr agents, and those listed in
   `~/.claude/sessions/<pid>.json` with a live pid.
 - Matching is the same as for live Claude agents (same prefilter, same record fields, same counts
-  and snippets).
+  and snippets). In addition, terms are matched against the session title: a term in a title
+  record (`custom-title`, `ai-title`, `summary`) counts toward coverage while scanning, and the
+  title shown is checked again before output. A session can match by its title alone (`count` 0).
 - Title: the newest `custom-title` record, else the newest `ai-title`, else an old-style `summary`,
   else the first message the person typed (80 characters), else the start of the session id. Title
   records are read from at most the last 2 MiB and the first 1 MiB of the transcript.
 - Guardrails: transcripts are read newest first, in 1 MiB chunks, on their own thread pool, at the
-  same time as the live search. The search stops when the newest 50 matching sessions are known,
-  or after 1.5 s from start. If time runs out, the output has the sessions found so far (the newest
-  ones) and `"history_partial": true`, and the popup says so.
+  same time as the live search. Every top-level transcript is read (a session hit by a `!term`
+  stops being read), and a bounded heap keeps the best `--history-max` (50) by score. The scan
+  stops after `--history-budget-ms` (1.5 s) from start; then the output ranks the sessions read so
+  far (the newest ones) and has `"history_partial": true`, and the popup says so.
 - Codex, OpenCode and other machines have no history search.
 
 History items in the JSON output:
@@ -43,15 +101,20 @@ History items in the JSON output:
 ```json
 "history": [{"session_id": "…", "cwd": "/Users/me/work/app", "project": "app",
              "title": "Fix login bug", "mtime_ms": 1766000000000, "count": 3,
-             "snippets": [{"role": "you", "text": "…", "ts": "2026-12-18T01:02:03.000Z"}],
+             "score": 20231.402, "terms_matched": ["login", "bug"],
+             "snippets": [{"role": "you", "text": "…", "ts": "2026-12-18T01:02:03.000Z",
+                           "terms": ["login", "bug"]}],
              "folder_exists": true}],
 "history_partial": false
 ```
 
-Real data (Apple M5 Pro, 939 sessions, 2.0 GB, `--history-only`, warm cache): rare word 0.19 to
-0.34 s with no match (every transcript read); common word 0.08 s and a 2-character query 0.12 s
-(50 newest found early); peak RSS 54 to 90 MB. With a cold cache the 1.5 s budget ends the rare-word
-scan with `history_partial: true`.
+Live results have the same `score`, `terms_matched` and snippet `terms` fields, and `results` is
+sorted by score.
+
+Real data (Apple M5 Pro, ~2 GB of transcripts, `--history-only`, warm cache, every transcript
+read): `herdr` 0.15 s, `"ai workflow"` 0.22 s, `rust benchmark` 0.28 s, `ai workflow` 0.48 s (the
+2-character `ai` makes almost every line a candidate); peak RSS 51 to 101 MB; none partial. Under
+heavy load or with a cold cache the 1.5 s budget can end the scan with `history_partial: true`.
 
 ## Layout
 
@@ -110,7 +173,8 @@ last keystroke, queries of 2+ characters). The binary:
    the OpenCode DB) in parallel;
 4. for each other machine, runs the search there (see below);
 5. at the same time, searches the closed Claude sessions of this machine (see History above);
-6. prints one JSON object: `{"results": [...], "skipped": [...], "unreachable": [...], "history": [...], "history_partial": false}`.
+6. prints one JSON object: `{"results": [...], "skipped": [...], "unreachable": [...], "history": [...], "history_partial": false}`,
+   with `results` and `history` sorted by score (see Ranking).
 
 ### Remote search
 
@@ -195,6 +259,10 @@ all 12 right.
 - **Remote machines need the binary.** The original needed `python3` on the remote machine. The port
   needs `agent-search` on the remote `PATH` or at `~/.local/bin/agent-search`
   (`install.py --bin-only`).
+- **Query syntax and ranking:** the original searched the whole query as one substring and sorted
+  by recency. `"quoted"` gives the old phrase search. A remote machine with an older
+  `agent-search` searches the query there as one phrase and sends no `score`; its agents sort
+  after the ranked ones.
 - **Superseding:** the original had no `--supersede` or `--cancel-search`. Each keystroke ran a full
   search to completion.
 

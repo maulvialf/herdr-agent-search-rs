@@ -2,6 +2,10 @@
 // on you, then unread ones (finished while you weren't looking), then working
 // and idle. Type to filter agents by name, and to search the transcripts of
 // every Claude Code, Codex and OpenCode agent for the text.
+// Query syntax (fzf-like, parsed the same way by agent-search): words match ANY
+// of them (`a b`, also `a | b`), results that match more words rank first;
+// "a phrase" is one literal term; !x drops agents/sessions that contain x;
+// 'x matches x as a whole word. One-character words are ignored.
 // ↑/↓ and Enter jump to the agent, Esc closes. Closed Claude Code sessions on
 // this Mac that match show under "History"; Enter resumes one
 // (`claude --resume <id>`) in a new space named after its project folder.
@@ -55,6 +59,74 @@ function cancelSearch() {
   exec(BIN(), ["--cancel-search", "--supersede"], { timeout: 5000 }).catch(() => {});
 }
 
+// Mirror of agent-search's query parser (README: Query syntax), for the agent-name filter,
+// demo mode and highlighting. Returns { pos: [{ text, low, exact }], neg: [...] }.
+const MAX_TERMS = 16;
+function parseQuery(q) {
+  const cs = [...q];
+  const word = (i) => i < cs.length && !/\s/.test(cs[i]);
+  const pos = [], neg = [];
+  const add = (text, quoted, exact, negated) => {
+    const plain = !quoted && !exact;
+    if (!text || (plain && (text === "|" || [...text].length < 2))) return;
+    const list = negated ? neg : pos;
+    const low = text.toLowerCase();
+    if (list.length >= MAX_TERMS || list.some((t) => t.low === low && t.exact === exact)) return;
+    list.push({ text, low, exact });
+  };
+  let i = 0;
+  while (i < cs.length) {
+    if (!word(i)) { i++; continue; }
+    let negated = false, exact = false;
+    if (cs[i] === "!" && word(i + 1)) { negated = true; i++; }
+    if (cs[i] === "'" && word(i + 1)) { exact = true; i++; }
+    if (cs[i] === '"') {
+      let j = i + 1;
+      while (j < cs.length && !(cs[j] === '"' && !word(j + 1))) j++;
+      if (j < cs.length) {
+        add(cs.slice(i + 1, j).join(""), true, exact, negated);
+        i = j + 1;
+        continue;
+      }
+    }
+    const st = i;
+    while (word(i)) i++;
+    add(cs.slice(st, i).join(""), false, exact, negated);
+  }
+  // nothing usable: the whole query is one literal term (the old behaviour)
+  if (!pos.length && !neg.length) pos.push({ text: q, low: q.toLowerCase(), exact: false });
+  return { pos, neg };
+}
+
+const ALNUM = /[\p{L}\p{N}]/u;
+
+// [start, end) of every non-overlapping hit of term t in the lowercased text.
+function findAll(low, t) {
+  const out = [];
+  if (!t.low) return out;
+  let at = 0;
+  for (;;) {
+    const i = low.indexOf(t.low, at);
+    if (i < 0) break;
+    const e = i + t.low.length;
+    if (t.exact && ((i > 0 && ALNUM.test(low[i - 1])) || (e < low.length && ALNUM.test(low[e])))) {
+      at = i + 1;
+      continue;
+    }
+    out.push([i, e]);
+    at = e;
+  }
+  return out;
+}
+
+const hasTerm = (low, t) => findAll(low, t).length > 0;
+
+// Positive terms found in the lowercased text, or null when a !term is in it.
+function termsIn(low, query) {
+  if (query.neg.some((t) => hasTerm(low, t))) return null;
+  return query.pos.filter((t) => hasTerm(low, t));
+}
+
 function nameOf(a) {
   return a.pane_name || a.title || a.tab_name || a.address;
 }
@@ -77,7 +149,7 @@ export default class AgentSearch extends View {
     this.inFlight = 0; // searches started and not yet returned
     this.error = null;
     this.handle = cx.focus_handle();
-    this.input = InputState.new({ placeholder: "Search agents and what they said…" });
+    this.input = InputState.new({ placeholder: "Search agents and what they said… (a b = any word, \"a b\" = phrase, !x = not, 'x = whole word)" });
     this.input.on("change", (_e, cx) => {
       this.filter = this.input.value();
       this.at = 0;
@@ -141,8 +213,11 @@ export default class AgentSearch extends View {
     if (!this.searching && this.inFlight > 0) cancelSearch();
     if (!this.searching || checking()) return;
     if (this.demo) {
-      const ql = q.toLowerCase();
-      this.hits = this.demo.hits.filter((h) => h.snippets.some((x) => x.text.toLowerCase().includes(ql)));
+      const query = parseQuery(q);
+      this.hits = this.demo.hits
+        .map((h) => ({ ...h, terms_matched: termsIn(h.snippets.map((x) => x.text).join("\n").toLowerCase(), query)?.map((t) => t.text) ?? [] }))
+        .filter((h) => h.terms_matched.length)
+        .sort((x, y) => y.terms_matched.length - x.terms_matched.length);
       this.unreachable = [];
       this.searching = false;
       return;
@@ -216,7 +291,13 @@ export default class AgentSearch extends View {
       if (!out.length) out.push({ kind: "note", text: "No agents running." });
       return out;
     }
-    const named = all.filter((a) => [nameOf(a), a.tab_name, a.space_name, a.title].join(" ").toLowerCase().includes(q));
+    // same terms as the transcript search: any word, no !word, more words matched first
+    const query = parseQuery(this.filter.trim());
+    const named = all
+      .map((a) => ({ a, n: termsIn([nameOf(a), a.tab_name, a.space_name, a.title].join(" ").toLowerCase(), query)?.length ?? 0 }))
+      .filter((x) => x.n > 0)
+      .sort((x, y) => y.n - x.n)
+      .map((x) => x.a);
     if (named.length) {
       out.push({ kind: "head", label: "Agents", count: named.length });
       for (const a of named) out.push({ kind: "agent", agent: a, address: a.address });
@@ -240,13 +321,13 @@ export default class AgentSearch extends View {
     if (down.length) out.push({ kind: "note", text: `Couldn't search ${down.join(", ")} (needs agent-search installed there).` });
     for (const h of this.hits) {
       const s = h.snippets[0];
-      out.push({ kind: "hit", agent: byAddr.get(h.address), address: h.address, where: where.get(h.address), count: h.count, snip: s });
+      out.push({ kind: "hit", agent: byAddr.get(h.address), address: h.address, where: where.get(h.address), count: h.count, matched: h.terms_matched, snip: s });
     }
     const hist = this.history ?? [];
     if (hist.length || this.historyPartial) {
       out.push({ kind: "head", label: "History", count: hist.length });
-      if (this.historyPartial) out.push({ kind: "note", text: "Showing the newest closed sessions searched in time; older ones were skipped." });
-      for (const h of hist) out.push({ kind: "hist", h, address: h.session_id, count: h.count, snip: h.snippets[0] });
+      if (this.historyPartial) out.push({ kind: "note", text: "Ranked among the newest closed sessions searched in time; older ones were skipped." });
+      for (const h of hist) out.push({ kind: "hist", h, address: h.session_id, count: h.count, matched: h.terms_matched, snip: h.snippets[0] });
     }
     return out;
   }
@@ -260,21 +341,50 @@ export default class AgentSearch extends View {
     return div().w(12).flex_none().text_color(t[st] ?? t.dim).child(st === "idle" ? "○" : st ? "●" : "·");
   }
 
-  // The snippet with the match in bold, kept near the start so it stays in view.
-  marked(t, text) {
-    const q = this.filter.trim();
-    const i = text.toLowerCase().indexOf(q.toLowerCase());
-    if (i < 0) return div().flex_1().min_w(0).truncate().child(text);
-    let pre = text.slice(0, i);
+  // Terms to highlight in a snippet: the ones agent-search says it holds (`terms`), else all.
+  snipTerms(s) {
+    const pos = parseQuery(this.filter.trim()).pos;
+    if (!Array.isArray(s?.terms)) return pos;
+    const have = new Set(s.terms.map((x) => String(x).toLowerCase()));
+    const m = pos.filter((x) => have.has(x.low));
+    return m.length ? m : pos;
+  }
+
+  // "2/3 words" when the query has more than one positive term.
+  coverage(t, matched) {
+    const n = parseQuery(this.filter.trim()).pos.length;
+    if (n < 2 || !Array.isArray(matched)) return null;
+    return div().flex_none().text_size(11).text_color(matched.length === n ? t.foreground : t.dim).child(`${matched.length}/${n} words`);
+  }
+
+  // The snippet with every term hit in bold, the first kept near the start so it stays in view.
+  marked(t, s) {
+    const text = s.text;
+    const low = text.toLowerCase();
+    const hits = this.snipTerms(s).flatMap((x) => findAll(low, x)).sort((a, b) => a[0] - b[0]);
+    const ranges = [];
+    for (const [a, b] of hits) {
+      const last = ranges[ranges.length - 1];
+      if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+      else ranges.push([a, b]);
+    }
+    if (!ranges.length) return div().flex_1().min_w(0).truncate().child(text);
+    const shown = ranges.slice(0, 8);
+    let pre = text.slice(0, shown[0][0]);
     if (pre.length > 48) pre = "…" + pre.slice(pre.length - 47);
+    const kids = [div().flex_none().child(pre)];
+    shown.forEach(([a, b], k) => {
+      kids.push(div().flex_none().font_bold().text_color(t.foreground).bg(t.selection).rounded(3).child(text.slice(a, b)));
+      const last = k === shown.length - 1;
+      const gap = text.slice(b, last ? text.length : shown[k + 1][0]);
+      kids.push(last ? div().flex_1().min_w(0).truncate().child(gap) : div().flex_none().child(gap));
+    });
     return h_flex()
       .flex_1()
       .min_w(0)
       .overflow_hidden()
       .whitespace_nowrap()
-      .child(div().flex_none().child(pre))
-      .child(div().flex_none().font_bold().text_color(t.foreground).bg(t.selection).rounded(3).child(text.slice(i, i + q.length)))
-      .child(div().flex_1().min_w(0).truncate().child(text.slice(i + q.length)));
+      .children(kids);
   }
 
   row(t, r, on) {
@@ -309,18 +419,19 @@ export default class AgentSearch extends View {
             h_flex().gap(8).items_center()
               .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).font_semibold().child(a ? nameOf(a) : r.address))
               .child(div().flex_none().text_size(11).text_color(t.dim).child(a ? whereOf(a) : r.where ?? ""))
+              .when(Boolean(this.coverage(t, r.matched)), (el) => el.child(this.coverage(t, r.matched)))
               .child(div().flex_none().text_size(11).text_color(t.dim).child(`${r.count}×`))
               .child(div().w(28).flex_none().text_right().text_size(11).text_color(t.dim).child(agoIso(s.ts))),
           )
           .child(
             h_flex().gap(6).items_center().text_size(12).text_color(t.muted)
               .child(div().flex_none().px(5).rounded(4).bg(t.hover).text_size(10.5).text_color(t.dim).child(ROLE[s.role] ?? s.role))
-              .child(this.marked(t, s.text)),
+              .child(this.marked(t, s)),
           ),
       );
   }
 
-  // A closed Claude session: project, title, hit count, age, and its newest matching message.
+  // A closed Claude session: project, title, coverage, hit count, age, and its best matching message.
   histRow(t, r, base) {
     const h = r.h, s = r.snip;
     return base(`as-y-${h.session_id}`).h(H.hist).py(6).items_start()
@@ -332,13 +443,14 @@ export default class AgentSearch extends View {
               .child(div().flex_none().max_w(180).truncate().text_color(t.foreground).font_semibold().child(h.project))
               .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(h.title))
               .when(!h.folder_exists, (el) => el.child(div().flex_none().text_size(11).text_color(t.blocked).child("folder no longer exists")))
+              .when(Boolean(this.coverage(t, r.matched)), (el) => el.child(this.coverage(t, r.matched)))
               .child(div().flex_none().text_size(11).text_color(t.dim).child(`${h.count}×`))
               .child(div().w(28).flex_none().text_right().text_size(11).text_color(t.dim).child(ago(h.mtime_ms))),
           )
           .when(Boolean(s), (el) => el.child(
             h_flex().gap(6).items_center().text_size(12).text_color(t.muted)
               .child(div().flex_none().px(5).rounded(4).bg(t.hover).text_size(10.5).text_color(t.dim).child(ROLE[s.role] ?? s.role))
-              .child(this.marked(t, s.text)),
+              .child(this.marked(t, s)),
           )),
       );
   }

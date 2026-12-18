@@ -10,24 +10,30 @@
 //! (after checking that pid is still an agent-search process of this user, started at the time
 //! recorded), then record this process. `--cancel-search` only does the kill. A search that gets
 //! SIGTERM/SIGINT/SIGHUP kills its own `hc` children, drops its pidfile and dies by that signal.
-//! Output JSON is the same as search.py:
-//!   {"results": [{"address", "count", "snippets": [{"role", "text", "ts"}]}], "skipped": [...], "unreachable": [...]}
+//! Query: fzf-style terms (see `tokens`/`Query`): `a b` and `a | b` match ANY term, `"a b"` is one
+//! literal phrase, `!x` drops sessions containing x, `'x` matches x as a whole word; one-character
+//! words are ignored. Each term is a case-insensitive literal substring, as the whole query was.
+//! Output JSON is search.py's plus ranking fields, sorted best first:
+//!   {"results": [{"address", "count", "score", "terms_matched", "snippets": [{"role", "text", "ts", "terms"}]}],
+//!    "skipped": [...], "unreachable": [...]}
 //! plus, unless --no-history, the closed Claude Code sessions of this machine that match:
-//!   "history": [{"session_id", "cwd", "project", "title", "mtime_ms", "count", "snippets", "folder_exists"}],
+//!   "history": [{"session_id", "cwd", "project", "title", "mtime_ms", "count", "score", "terms_matched",
+//!                "snippets", "folder_exists"}],
 //!   "history_partial": bool
 //!
 //! Design: all agents' transcripts are resolved in one pass (one walk of ~/.claude/projects, one
 //! query per sqlite DB), every transcript is split into ~1 MiB line-aligned chunks, and chunks are
 //! searched in parallel (rayon). Each chunk is read with positional reads (bounded memory, no mmap,
 //! so a truncated file cannot SIGBUS), ASCII-lowercased, and scanned with memchr::memmem for a
-//! prefilter pattern; only lines that hold a candidate are decoded and JSON-parsed. Per-chunk
-//! results (count + newest 3 snippets) merge associatively in file order.
+//! prefilter pattern of any term; only lines that hold a candidate are decoded and JSON-parsed.
+//! Per-chunk results (counts, weighted hits per term, best 3 snippets) merge associatively in file
+//! order; sessions are then scored (see `Acc::rank`).
 
 use memchr::{memchr, memmem, memrchr};
 use rayon::prelude::*;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -219,6 +225,7 @@ fn iso(ms: f64) -> Option<String> {
 
 // ============================================================ needle + prefilter
 
+#[derive(Clone)]
 struct Pat {
     f: memmem::Finder<'static>,
     /// for the `\u` pattern: which escapes make a line a candidate
@@ -267,44 +274,35 @@ impl Needle {
         (0x20..0x80).contains(&v) || (i && v == 0x130) || (k && v == 0x212a)
     }
 
-    /// Next candidate position >= from in the lowered buffer.
-    fn next_candidate(&self, pats: &[Pat], low: &[u8], from: usize, cache: &mut [Option<usize>]) -> Option<usize> {
-        let mut best = usize::MAX;
-        for (pi, p) in pats.iter().enumerate() {
-            let cur = match cache[pi] {
-                Some(c) if c >= from => c,
-                _ => {
-                    let mut at = from;
-                    let found = loop {
-                        match p.f.find(&low[at..]) {
-                            None => break usize::MAX,
-                            Some(o) => {
-                                let hit = at + o;
-                                match p.ucheck {
-                                    Some((k, i)) if !Self::u_danger(low, hit, k, i) => at = hit + 1,
-                                    _ => break hit,
-                                }
+}
+
+/// Next candidate position >= from in the lowered buffer.
+fn next_candidate(pats: &[Pat], low: &[u8], from: usize, cache: &mut [Option<usize>]) -> Option<usize> {
+    let mut best = usize::MAX;
+    for (pi, p) in pats.iter().enumerate() {
+        let cur = match cache[pi] {
+            Some(c) if c >= from => c,
+            _ => {
+                let mut at = from;
+                let found = loop {
+                    match p.f.find(&low[at..]) {
+                        None => break usize::MAX,
+                        Some(o) => {
+                            let hit = at + o;
+                            match p.ucheck {
+                                Some((k, i)) if !Needle::u_danger(low, hit, k, i) => at = hit + 1,
+                                _ => break hit,
                             }
                         }
-                    };
-                    cache[pi] = Some(found);
-                    found
-                }
-            };
-            best = best.min(cur);
-        }
-        (best != usize::MAX).then_some(best)
-    }
-
-    fn row_is_candidate(&self, low: &[u8]) -> bool {
-        match &self.pats {
-            None => true,
-            Some(pats) => {
-                let mut cache = vec![None; pats.len()];
-                self.next_candidate(pats, low, 0, &mut cache).is_some()
+                    }
+                };
+                cache[pi] = Some(found);
+                found
             }
-        }
+        };
+        best = best.min(cur);
     }
+    (best != usize::MAX).then_some(best)
 }
 
 /// Patterns (ASCII-lowercased bytes) such that every raw JSON line whose decoded strings could
@@ -400,6 +398,266 @@ fn preimages(wanted: &HashSet<char>) -> HashMap<char, Vec<char>> {
     m
 }
 
+// ============================================================ query (fzf-style terms)
+
+/// At most this many positive (and, separately, negative) terms are used; extra terms are ignored.
+const MAX_TERMS: usize = 16;
+
+/// One search term: a case-insensitive literal substring, or a whole word when `exact`.
+struct Term {
+    /// as typed, without its operators (reported in `terms_matched` and snippet `terms`)
+    text: String,
+    n: Needle,
+    /// `'term`: whole words only (word boundaries: non-alphanumeric chars, start, end)
+    exact: bool,
+}
+
+/// The parsed query: a line/session matches if it holds ANY positive term (OR), and a session
+/// is dropped if any negative (`!term`) term occurs anywhere in its searched fields.
+struct Query {
+    pos: Vec<Term>,
+    neg: Vec<Term>,
+    /// union of every term's prefilter (positive and negative); None = parse every line
+    pats: Option<Vec<Pat>>,
+}
+
+/// Split a query into (text, quoted, exact, negated) tokens. Whitespace separates tokens;
+/// `!` and then `'` prefix a token; a token that starts with `"` runs to the next `"` that is
+/// followed by whitespace or the end of the query (so it may contain spaces and quotes). A `"`
+/// without such a closing quote, or anywhere else in a token, is a literal character.
+fn tokens(q: &str) -> Vec<(String, bool, bool, bool)> {
+    let cs: Vec<char> = q.chars().collect();
+    let word = |i: usize| i < cs.len() && !py_space(cs[i]);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < cs.len() {
+        if py_space(cs[i]) {
+            i += 1;
+            continue;
+        }
+        let (mut neg, mut exact) = (false, false);
+        if cs[i] == '!' && word(i + 1) {
+            neg = true;
+            i += 1;
+        }
+        if cs[i] == '\'' && word(i + 1) {
+            exact = true;
+            i += 1;
+        }
+        if cs[i] == '"' {
+            if let Some(j) = (i + 1..cs.len()).find(|&j| cs[j] == '"' && !word(j + 1)) {
+                out.push((cs[i + 1..j].iter().collect(), true, exact, neg));
+                i = j + 1;
+                continue;
+            }
+        }
+        let st = i;
+        while word(i) {
+            i += 1;
+        }
+        out.push((cs[st..i].iter().collect(), false, exact, neg));
+    }
+    out
+}
+
+impl Query {
+    fn new(q: &str) -> Query {
+        let mut pos: Vec<Term> = Vec::new();
+        let mut neg: Vec<Term> = Vec::new();
+        for (text, quoted, exact, negated) in tokens(q) {
+            let plain = !quoted && !exact;
+            // `a | b` is the same as `a b`; one-character words are too common to be useful
+            if text.is_empty() || (plain && (text == "|" || text.chars().count() < 2)) {
+                continue;
+            }
+            let list = if negated { &mut neg } else { &mut pos };
+            let n = Needle::new(&text);
+            if list.len() >= MAX_TERMS || list.iter().any(|t| t.n.ql == n.ql && t.exact == exact) {
+                continue;
+            }
+            list.push(Term { text, n, exact });
+        }
+        if pos.is_empty() && neg.is_empty() {
+            // nothing usable (empty, or only one-character words): the whole query is one
+            // literal term, which is what every query was before multi-term search
+            pos.push(Term { text: q.to_string(), n: Needle::new(q), exact: false });
+        }
+        let mut pats = Some(Vec::new());
+        for t in pos.iter().chain(&neg) {
+            match (&mut pats, &t.n.pats) {
+                (Some(all), Some(p)) => all.extend(p.iter().cloned()),
+                _ => pats = None,
+            }
+        }
+        Query { pos, neg, pats }
+    }
+
+    fn row_is_candidate(&self, low: &[u8]) -> bool {
+        match &self.pats {
+            None => true,
+            Some(pats) => {
+                let mut cache = vec![None; pats.len()];
+                next_candidate(pats, low, 0, &mut cache).is_some()
+            }
+        }
+    }
+
+    fn term_texts(&self, mask: u32) -> Vec<&str> {
+        self.pos.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, t)| t.text.as_str()).collect()
+    }
+
+    /// `collect()` for one piece: count every positive term, note exclusions, keep a snippet.
+    fn piece(&self, acc: &mut Acc, role: &'static str, text: &str, ts: &Value) {
+        if acc.excluded {
+            return; // the session is dropped anyway
+        }
+        let low = text.to_lowercase();
+        if self.neg.iter().any(|t| t.scan(&low, 0.0).0 > 0) {
+            acc.excluded = true;
+            return;
+        }
+        let rw = role_weight(role);
+        let (mut mask, mut first, mut first_chars) = (0u32, usize::MAX, 0);
+        for (ti, t) in self.pos.iter().enumerate() {
+            let (h, w, at) = t.scan(&low, rw);
+            if h == 0 {
+                continue;
+            }
+            acc.count += h;
+            acc.w[ti] += w;
+            mask |= 1 << ti;
+            if at < first {
+                first = at;
+                first_chars = t.n.q_chars;
+            }
+        }
+        if mask == 0 {
+            return;
+        }
+        if let Some(ms) = ts.as_str().and_then(iso_ms) {
+            acc.newest_ms = acc.newest_ms.max(ms);
+        }
+        acc.push(Snip { role, text: snippet(text, &low, first, first_chars), ts: ts.clone(), terms: mask });
+    }
+
+    /// A session title (title records, and the final title of a history hit): terms found count
+    /// toward coverage with the title weight, once per term; hit counts are not changed.
+    fn title(&self, acc: &mut Acc, text: &str) {
+        let low = text.to_lowercase();
+        if self.neg.iter().any(|t| t.scan(&low, 0.0).0 > 0) {
+            acc.excluded = true;
+            return;
+        }
+        for (ti, t) in self.pos.iter().enumerate() {
+            let (h, w, _) = t.scan(&low, W_TITLE);
+            if h > 0 {
+                acc.tw[ti] = acc.tw[ti].max(w);
+            }
+        }
+    }
+}
+
+// ============================================================ scoring
+
+/// Hit weights by where the hit is: the person's own messages and the session title weigh most,
+/// then the agent's text, then tool input and output.
+const W_TITLE: f64 = 3.0;
+fn role_weight(role: &str) -> f64 {
+    match role {
+        "you" => 3.0,
+        "tool" | "result" => 1.0,
+        _ => 2.0,
+    }
+}
+/// Hit weights by word boundaries: whole word, word start, inside a word.
+const W_WHOLE: f64 = 2.0;
+const W_START: f64 = 1.0;
+const W_MID: f64 = 0.25;
+/// score = coverage * COVERAGE + min(Σ_terms QUALITY * ln(1 + weighted hits), QUALITY_CAP)
+///         + RECENCY * 0.5^(age_days / HALF_LIFE_DAYS)
+const COVERAGE: f64 = 10000.0;
+const QUALITY: f64 = 100.0;
+const QUALITY_CAP: f64 = 9000.0;
+const RECENCY: f64 = 10.0;
+const HALF_LIFE_DAYS: f64 = 7.0;
+
+/// Is the hit at bytes [s, e) of `low` at a word start / word end?
+fn bounds(low: &str, s: usize, e: usize) -> (bool, bool) {
+    let start = low[..s].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+    let end = low[e..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+    (start, end)
+}
+
+impl Term {
+    /// (hits, weighted hits, byte offset of the first hit) of this term in lowered text.
+    /// Hits are non-overlapping, left to right, like str.count().
+    fn scan(&self, low: &str, rw: f64) -> (u64, f64, usize) {
+        let ql = &self.n.ql;
+        if ql.is_empty() {
+            let h = low.chars().count() as u64 + 1;
+            return (h, h as f64 * rw * W_MID, 0);
+        }
+        let b = low.as_bytes();
+        let (mut hits, mut w, mut first) = (0u64, 0.0, usize::MAX);
+        let mut at = 0;
+        while let Some(o) = self.n.finder.find(&b[at..]) {
+            let s = at + o;
+            let e = s + ql.len();
+            let (ws, we) = bounds(low, s, e);
+            if self.exact && !(ws && we) {
+                at = s + low[s..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+            hits += 1;
+            w += rw * if ws && we { W_WHOLE } else if ws { W_START } else { W_MID };
+            first = first.min(s);
+            at = e;
+        }
+        (hits, w, first)
+    }
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+}
+
+/// Milliseconds since the epoch of an ISO 8601 timestamp such as "2026-12-18T01:02:03.000Z".
+fn iso_ms(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    let num = |a: usize, z: usize| -> Option<i64> {
+        let t = s.get(a..z)?;
+        t.bytes().all(|c| c.is_ascii_digit()).then(|| t.parse().ok()).flatten()
+    };
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, se) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let mut i = 19;
+    let mut frac = 0.0;
+    if b.get(i) == Some(&b'.') {
+        let st = i;
+        i += 1;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        frac = s[st..i].parse::<f64>().unwrap_or(0.0);
+    }
+    let off = match b.get(i) {
+        Some(b'+') => num(i + 1, i + 3)? * 60 + num(i + 4, i + 6)?,
+        Some(b'-') => -(num(i + 1, i + 3)? * 60 + num(i + 4, i + 6)?),
+        _ => 0,
+    };
+    // days_from_civil (Howard Hinnant)
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(((days * 86400 + h * 3600 + mi * 60 + se - off * 60) as f64 + frac) * 1000.0)
+}
+
 // ============================================================ accumulation
 
 #[derive(Clone)]
@@ -407,26 +665,81 @@ struct Snip {
     role: &'static str,
     text: String,
     ts: Value,
+    /// bit i: positive term i occurs in the message this snippet comes from
+    terms: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Acc {
+    /// total hits of all positive terms
     count: u64,
-    snips: VecDeque<Snip>,
+    /// the best MAX_SNIPPETS snippets by (distinct terms, file order), kept in file order
+    snips: Vec<Snip>,
+    /// weighted hits per positive term (messages)
+    w: [f64; MAX_TERMS],
+    /// title weight per positive term (history only)
+    tw: [f64; MAX_TERMS],
+    /// newest matching message (ms since the epoch; 0 = unknown)
+    newest_ms: f64,
+    /// a negative term occurs: the session is dropped
+    excluded: bool,
+    /// set by `rank`
+    score: f64,
+    matched: u32,
 }
 
 impl Acc {
+    /// `s` is newer than every kept snippet. It replaces the oldest of those with the fewest
+    /// terms if it has at least as many, so the kept set is the top MAX_SNIPPETS by
+    /// (term count, position); merging chunk results in file order gives the same set.
     fn push(&mut self, s: Snip) {
         if self.snips.len() == MAX_SNIPPETS {
-            self.snips.pop_front();
+            let worst = (0..self.snips.len()).min_by_key(|&i| self.snips[i].terms.count_ones()).unwrap();
+            if s.terms.count_ones() < self.snips[worst].terms.count_ones() {
+                return;
+            }
+            self.snips.remove(worst);
         }
-        self.snips.push_back(s);
+        self.snips.push(s);
     }
     fn merge(&mut self, other: Acc) {
         self.count += other.count;
+        self.excluded |= other.excluded;
+        self.newest_ms = self.newest_ms.max(other.newest_ms);
+        for i in 0..MAX_TERMS {
+            self.w[i] += other.w[i];
+            self.tw[i] = self.tw[i].max(other.tw[i]);
+        }
         for s in other.snips {
             self.push(s);
         }
+    }
+    fn title_hit(&self) -> bool {
+        self.tw.iter().any(|&w| w > 0.0)
+    }
+    /// Set `score` and `matched` (see the constants above). `title`: count title hits.
+    fn rank(&mut self, title: bool, recency_ms: f64, now: f64) {
+        let (mut mask, mut q) = (0u32, 0.0);
+        for i in 0..MAX_TERMS {
+            let w = self.w[i] + if title { self.tw[i] } else { 0.0 };
+            if w > 0.0 {
+                mask |= 1 << i;
+                q += QUALITY * (1.0 + w).ln();
+            }
+        }
+        let rec = if recency_ms > 0.0 {
+            RECENCY * 0.5f64.powf(((now - recency_ms) / 86_400_000.0).max(0.0) / HALF_LIFE_DAYS)
+        } else {
+            0.0
+        };
+        self.matched = mask;
+        self.score = mask.count_ones() as f64 * COVERAGE + q.min(QUALITY_CAP) + rec;
+    }
+    /// Snippets best first: most terms, then newest.
+    fn best_snips(&self) -> impl Iterator<Item = &Snip> {
+        let mut v: Vec<(usize, &Snip)> = self.snips.iter().enumerate().collect();
+        v.sort_by(|a, b| b.1.terms.count_ones().cmp(&a.1.terms.count_ones()).then(b.0.cmp(&a.0)));
+        v.into_iter().map(|(_, s)| s)
     }
 }
 
@@ -472,23 +785,6 @@ fn snippet(text: &str, low: &str, at_byte: usize, n: usize) -> String {
     out
 }
 
-impl Needle {
-    /// `collect()` for one piece.
-    fn piece(&self, acc: &mut Acc, role: &'static str, text: &str, ts: &Value) {
-        let low = text.to_lowercase();
-        let (at, count) = if self.ql.is_empty() {
-            (0, low.chars().count() as u64 + 1)
-        } else {
-            match self.finder.find(low.as_bytes()) {
-                None => return,
-                Some(at) => (at, self.finder.find_iter(low.as_bytes()).count() as u64),
-            }
-        };
-        acc.count += count;
-        acc.push(Snip { role, text: snippet(text, &low, at, self.q_chars), ts: ts.clone() });
-    }
-}
-
 // ============================================================ adapters
 
 #[derive(Clone, Copy)]
@@ -497,11 +793,18 @@ enum Kind {
     Codex,
 }
 
-fn claude_record(n: &Needle, acc: &mut Acc, rec: &Map<String, Value>) {
+fn claude_record(n: &Query, acc: &mut Acc, rec: &Map<String, Value>) {
     let who = match rec.get("type").and_then(Value::as_str) {
         Some("user") => "you",
         Some("assistant") => "claude",
-        _ => return,
+        // title records (custom-title, ai-title, old-style summary): title hits, no counts
+        ty => {
+            let t = rec.get("customTitle").or_else(|| rec.get("aiTitle")).or_else(|| if ty == Some("summary") { rec.get("summary") } else { None });
+            if let Some(t) = t.and_then(Value::as_str) {
+                n.title(acc, t);
+            }
+            return;
+        }
     };
     let ts = rec.get("timestamp").cloned().unwrap_or(Value::Null);
     let content = match rec.get("message") {
@@ -537,7 +840,7 @@ fn claude_record(n: &Needle, acc: &mut Acc, rec: &Map<String, Value>) {
     }
 }
 
-fn codex_record(n: &Needle, acc: &mut Acc, rec: &Map<String, Value>) {
+fn codex_record(n: &Query, acc: &mut Acc, rec: &Map<String, Value>) {
     if rec.get("type").and_then(Value::as_str) != Some("response_item") {
         return;
     }
@@ -579,7 +882,7 @@ fn codex_record(n: &Needle, acc: &mut Acc, rec: &Map<String, Value>) {
     }
 }
 
-fn process_line(n: &Needle, kind: Kind, acc: &mut Acc, line: &[u8]) {
+fn process_line(n: &Query, kind: Kind, acc: &mut Acc, line: &[u8]) {
     let text = String::from_utf8_lossy(line);
     if let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(&text) {
         match kind {
@@ -620,7 +923,7 @@ fn read_more(f: &File, buf: &mut Vec<u8>, off: u64, want: usize) -> std::io::Res
 }
 
 /// Search the complete lines in `data` (every line ends at '\n' or at the end of `data`).
-fn search_lines(n: &Needle, kind: Kind, acc: &mut Acc, data: &[u8]) {
+fn search_lines(n: &Query, kind: Kind, acc: &mut Acc, data: &[u8]) {
     match &n.pats {
         None => {
             for line in data.split(|&b| b == b'\n') {
@@ -632,7 +935,7 @@ fn search_lines(n: &Needle, kind: Kind, acc: &mut Acc, data: &[u8]) {
             let mut cache = vec![None; pats.len()];
             let mut pos = 0;
             while pos < data.len() {
-                let p = match n.next_candidate(pats, &low, pos, &mut cache) {
+                let p = match next_candidate(pats, &low, pos, &mut cache) {
                     Some(p) => p,
                     None => break,
                 };
@@ -647,7 +950,7 @@ fn search_lines(n: &Needle, kind: Kind, acc: &mut Acc, data: &[u8]) {
 
 /// The line starting at `off` runs past its chunk. Stream it through the prefilter without
 /// holding it; returns (is candidate, end offset of the line, excluding '\n').
-fn scan_tail(n: &Needle, f: &File, off: u64) -> std::io::Result<(bool, u64)> {
+fn scan_tail(n: &Query, f: &File, off: u64) -> std::io::Result<(bool, u64)> {
     const W: usize = 1 << 20;
     let pats = match &n.pats {
         None => return Ok((true, find_line_end(f, off)?)),
@@ -672,7 +975,7 @@ fn scan_tail(n: &Needle, f: &File, off: u64) -> std::io::Result<(bool, u64)> {
             scan.drain(..carry);
             scan.extend(part.iter().map(|b| b.to_ascii_lowercase()));
             let mut cache = vec![None; pats.len()];
-            cand = n.next_candidate(pats, &scan, 0, &mut cache).is_some();
+            cand = next_candidate(pats, &scan, 0, &mut cache).is_some();
         }
         match nl {
             Some(i) => return Ok((cand, at + i as u64)),
@@ -695,7 +998,7 @@ fn find_line_end(f: &File, mut at: u64) -> std::io::Result<u64> {
 }
 
 /// Search the lines that start in [s, e) of the file.
-fn search_chunk(n: &Needle, kind: Kind, path: &Path, s: u64, e: u64) -> std::io::Result<Acc> {
+fn search_chunk(n: &Query, kind: Kind, path: &Path, s: u64, e: u64) -> std::io::Result<Acc> {
     let mut acc = Acc::default();
     let f = File::open(path)?;
     let s0 = s.saturating_sub(1);
@@ -745,7 +1048,7 @@ fn open_ro(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
     Ok(c)
 }
 
-fn opencode_session(n: &Needle, conn: &rusqlite::Connection, sid: &str) -> rusqlite::Result<Acc> {
+fn opencode_session(n: &Query, conn: &rusqlite::Connection, sid: &str) -> rusqlite::Result<Acc> {
     let mut acc = Acc::default();
     let mut st = conn.prepare_cached(
         "SELECT time_created, 'message', type, data FROM session_message WHERE session_id = ? AND type = 'user' \
@@ -1027,8 +1330,7 @@ enum Task {
 }
 
 /// {address: agent} -> (results [(address, Acc)], skipped addresses, live Claude session ids)
-fn search_agents(q: &str, agents: &Map<String, Value>) -> (Vec<(String, Acc)>, Vec<String>, HashSet<String>) {
-    let n = Needle::new(q);
+fn search_agents(n: &Query, agents: &Map<String, Value>) -> (Vec<(String, Acc)>, Vec<String>, HashSet<String>) {
     let home = home_dir();
     let list: Vec<(&String, &Value)> = agents.iter().collect();
     let mut plans: Vec<Plan> = (0..list.len()).map(|_| Plan::Skip).collect();
@@ -1056,12 +1358,12 @@ fn search_agents(q: &str, agents: &Map<String, Value>) -> (Vec<(String, Acc)>, V
         .map_init(
             || None::<rusqlite::Connection>,
             |conn, t| match t {
-                Task::File(k, i, path, s, e) => (*i, search_chunk(&n, *k, path, *s, *e).ok()),
+                Task::File(k, i, path, s, e) => (*i, search_chunk(n, *k, path, *s, *e).ok()),
                 Task::OpenCode(i, sid) => {
                     if conn.is_none() {
                         *conn = ocdb.as_deref().and_then(|p| open_ro(p).ok());
                     }
-                    (*i, conn.as_ref().and_then(|c| opencode_session(&n, c, sid).ok()))
+                    (*i, conn.as_ref().and_then(|c| opencode_session(n, c, sid).ok()))
                 }
             },
         )
@@ -1077,13 +1379,19 @@ fn search_agents(q: &str, agents: &Map<String, Value>) -> (Vec<(String, Acc)>, V
     }
     let mut results = Vec::new();
     let mut skipped = Vec::new();
+    let now = now_ms();
     for ((addr, _), acc) in list.iter().zip(accs) {
         match acc {
             None => skipped.push((*addr).clone()),
-            Some(a) if a.count > 0 => results.push(((*addr).clone(), a)),
+            Some(mut a) if a.count > 0 && !a.excluded => {
+                a.rank(false, a.newest_ms, now);
+                results.push(((*addr).clone(), a))
+            }
             Some(_) => {}
         }
     }
+    // best first; ties: newest matching message, then address
+    results.sort_by(|(xa, x), (ya, y)| y.score.total_cmp(&x.score).then(y.newest_ms.total_cmp(&x.newest_ms)).then(xa.cmp(ya)));
     (results, skipped, live_sids)
 }
 
@@ -1371,11 +1679,43 @@ fn cwd_beyond(file: &File, from: u64, len: u64) -> Option<String> {
     None
 }
 
-/// Search the closed Claude sessions of this machine, newest first, until `opts.max` matching
-/// sessions are known, every transcript is read, or the time budget runs out (then partial).
-/// Sessions in `exclude`, and sessions of running Claude processes, are left out.
-fn search_history(q: &str, opts: HistOpts, start: Instant, exclude: &HashSet<String>) -> (Vec<HistHit>, bool) {
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+/// A matching history session, ordered by (score, mtime, newer file) for the bounded heap.
+struct Ranked {
+    fi: usize,
+    mtime_ms: u64,
+    acc: Acc,
+}
+
+impl Ranked {
+    fn key(&self) -> (f64, u64, std::cmp::Reverse<usize>) {
+        (self.acc.score, self.mtime_ms, std::cmp::Reverse(self.fi))
+    }
+}
+impl PartialEq for Ranked {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for Ranked {}
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Ranked {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        let (a, b) = (self.key(), o.key());
+        a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+    }
+}
+
+/// Search the closed Claude sessions of this machine: read every top-level transcript, newest
+/// first, until all are read or the time budget runs out (then partial), and keep the best
+/// `opts.max` sessions by score in a bounded heap. Sessions in `exclude`, and sessions of running
+/// Claude processes, are left out.
+fn search_history(n: &Query, opts: HistOpts, start: Instant, exclude: &HashSet<String>) -> (Vec<HistHit>, bool) {
+    use std::cmp::Reverse;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::sync::Mutex;
     let deadline = start + opts.budget;
     let home = home_dir();
@@ -1383,116 +1723,122 @@ fn search_history(q: &str, opts: HistOpts, start: Instant, exclude: &HashSet<Str
     let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("history-{}", i)).build() else {
         return (vec![], false);
     };
-    {
-        let n = Needle::new(q);
-        let (mut skip, stale) = running_claude_sids(&home);
-        skip.extend(exclude.iter().cloned());
-        // the caller drops live agents' sessions afterwards; those come from ~/.claude/sessions
-        // entries, so fetch one more per entry whose pid looked dead, then cut to opts.max
-        let max = opts.max.saturating_add(stale.min(64));
-        let mut files = pool.install(|| history_files(&home));
-        files.retain(|f| !skip.contains(&f.sid));
-        if max == 0 || files.is_empty() {
-            return (vec![], false);
-        }
-        // chunk tasks in file order (newest file first)
-        let mut tasks: Vec<(usize, u64, u64)> = Vec::new();
-        let mut first_task = Vec::with_capacity(files.len());
-        for (fi, f) in files.iter().enumerate() {
-            first_task.push(tasks.len());
-            let mut s = 0;
-            while s < f.len {
-                let e = (s + CHUNK).min(f.len);
-                tasks.push((fi, s, e));
-                s = e;
-            }
-        }
+    let (mut skip, stale) = running_claude_sids(&home);
+    skip.extend(exclude.iter().cloned());
+    // the caller drops live agents' sessions afterwards; those come from ~/.claude/sessions
+    // entries, so keep one more per entry whose pid looked dead, then cut to opts.max
+    let max = opts.max.saturating_add(stale.min(64));
+    let mut files = pool.install(|| history_files(&home));
+    files.retain(|f| !skip.contains(&f.sid));
+    if max == 0 || files.is_empty() {
+        return (vec![], false);
+    }
+    // chunk tasks in file order (newest file first)
+    let mut tasks: Vec<(usize, u64, u64)> = Vec::new();
+    let mut first_task = Vec::with_capacity(files.len() + 1);
+    for (fi, f) in files.iter().enumerate() {
         first_task.push(tasks.len());
-        let remaining: Vec<AtomicUsize> = (0..files.len()).map(|fi| AtomicUsize::new(first_task[fi + 1] - first_task[fi])).collect();
-        let counts: Vec<AtomicU64> = (0..files.len()).map(|_| AtomicU64::new(0)).collect();
-        let failed: Vec<AtomicBool> = (0..files.len()).map(|_| AtomicBool::new(false)).collect();
-        let results: Vec<Mutex<Option<Acc>>> = (0..tasks.len()).map(|_| Mutex::new(None)).collect();
-        let next = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
-        let timed_out = AtomicBool::new(false);
-        // frontier: files [0, at) are complete; `matched` of them have a hit
-        let frontier = Mutex::new((0usize, 0usize));
-        let advance = || {
-            let mut fr = frontier.lock().unwrap_or_else(|e| e.into_inner());
-            while fr.0 < files.len() && remaining[fr.0].load(SeqCst) == 0 {
-                if !failed[fr.0].load(SeqCst) && counts[fr.0].load(SeqCst) > 0 {
-                    fr.1 += 1;
-                }
-                fr.0 += 1;
+        let mut s = 0;
+        while s < f.len {
+            let e = (s + CHUNK).min(f.len);
+            tasks.push((fi, s, e));
+            s = e;
+        }
+    }
+    first_task.push(tasks.len());
+    let remaining: Vec<AtomicUsize> = (0..files.len()).map(|fi| AtomicUsize::new(first_task[fi + 1] - first_task[fi])).collect();
+    let failed: Vec<AtomicBool> = (0..files.len()).map(|_| AtomicBool::new(false)).collect();
+    let excluded: Vec<AtomicBool> = (0..files.len()).map(|_| AtomicBool::new(false)).collect();
+    // per-chunk results, taken (merged) as soon as their file is complete
+    let results: Vec<Mutex<Option<Acc>>> = (0..tasks.len()).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let timed_out = AtomicBool::new(false);
+    let now = now_ms();
+    let heap: Mutex<BinaryHeap<Reverse<Ranked>>> = Mutex::new(BinaryHeap::with_capacity(max + 1));
+    let offer = |fi: usize| {
+        if failed[fi].load(SeqCst) || excluded[fi].load(SeqCst) {
+            return;
+        }
+        let mut acc = Acc::default();
+        for slot in &results[first_task[fi]..first_task[fi + 1]] {
+            if let Some(a) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                acc.merge(a);
             }
-            if fr.1 >= max {
-                stop.store(true, SeqCst);
-            }
-        };
-        advance(); // empty files at the front
-        // called from this thread, which is not a worker of `pool`
-        pool.broadcast(|_| loop {
-            if stop.load(SeqCst) {
-                break;
-            }
-            let t = next.fetch_add(1, SeqCst);
-            if t >= tasks.len() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                timed_out.store(true, SeqCst);
-                stop.store(true, SeqCst);
-                break;
-            }
-            let (fi, s, e) = tasks[t];
-            match search_chunk(&n, Kind::Claude, &files[fi].path, s, e) {
-                Ok(acc) => {
-                    counts[fi].fetch_add(acc.count, SeqCst);
-                    *results[t].lock().unwrap_or_else(|e| e.into_inner()) = Some(acc);
-                }
+        }
+        if acc.excluded || (acc.count == 0 && !acc.title_hit()) {
+            return;
+        }
+        let mtime_ms = files[fi].mtime_ms;
+        acc.rank(true, mtime_ms as f64, now);
+        let mut h = heap.lock().unwrap_or_else(|e| e.into_inner());
+        h.push(Reverse(Ranked { fi, mtime_ms, acc }));
+        if h.len() > max {
+            h.pop();
+        }
+    };
+    // called from this thread, which is not a worker of `pool`
+    pool.broadcast(|_| loop {
+        let t = next.fetch_add(1, SeqCst);
+        if t >= tasks.len() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            timed_out.store(true, SeqCst);
+            break;
+        }
+        let (fi, s, e) = tasks[t];
+        // a session already excluded by a `!term`, or unreadable, needs no more chunks read
+        if !excluded[fi].load(SeqCst) && !failed[fi].load(SeqCst) {
+            match search_chunk(n, Kind::Claude, &files[fi].path, s, e) {
+                Ok(acc) if acc.excluded => excluded[fi].store(true, SeqCst),
+                Ok(acc) if acc.count > 0 || acc.title_hit() => *results[t].lock().unwrap_or_else(|e| e.into_inner()) = Some(acc),
+                Ok(_) => {}
                 Err(_) => failed[fi].store(true, SeqCst),
             }
-            if remaining[fi].fetch_sub(1, SeqCst) == 1 {
-                advance();
-            }
-        });
-        let partial = timed_out.load(SeqCst);
-        // merge each file's chunks in file order; a file cut off by the budget keeps what was read
-        let mut picked: Vec<(usize, Acc)> = Vec::new();
-        for (fi, _) in files.iter().enumerate() {
-            if picked.len() >= max {
-                break;
-            }
-            if failed[fi].load(SeqCst) || counts[fi].load(SeqCst) == 0 {
-                continue;
-            }
-            let mut acc = Acc::default();
-            for slot in &results[first_task[fi]..first_task[fi + 1]] {
-                if let Some(a) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    acc.merge(a);
-                }
-            }
-            picked.push((fi, acc));
         }
-        let hits: Vec<HistHit> = pool.install(|| picked
+        if remaining[fi].fetch_sub(1, SeqCst) == 1 {
+            offer(fi);
+        }
+    });
+    let partial = timed_out.load(SeqCst);
+    if partial {
+        // files cut off by the budget keep what was read
+        for (fi, left) in remaining.iter().enumerate() {
+            if left.load(SeqCst) > 0 {
+                offer(fi);
+            }
+        }
+    }
+    let picked = heap.into_inner().unwrap_or_else(|e| e.into_inner()).into_vec();
+    let mut hits: Vec<HistHit> = pool.install(|| {
+        picked
             .into_par_iter()
-            .map(|(fi, acc)| {
-                let f = &files[fi];
+            .filter_map(|Reverse(r)| {
+                let f = &files[r.fi];
                 let (cwd, title) = history_meta(f);
+                // title bonus from the title shown (the scan saw only title records with a term)
+                let mut acc = r.acc;
+                acc.tw = [0.0; MAX_TERMS];
+                n.title(&mut acc, &title);
+                if acc.excluded || (acc.count == 0 && !acc.title_hit()) {
+                    return None;
+                }
+                acc.rank(true, f.mtime_ms as f64, now);
                 let project = Path::new(&cwd)
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .filter(|n| !n.is_empty())
                     .unwrap_or_else(|| if cwd.is_empty() { "?".into() } else { cwd.clone() });
                 let folder_exists = !cwd.is_empty() && Path::new(&cwd).is_dir();
-                HistHit { sid: f.sid.clone(), cwd, project, title, mtime_ms: f.mtime_ms, acc, folder_exists }
+                Some(HistHit { sid: f.sid.clone(), cwd, project, title, mtime_ms: f.mtime_ms, acc, folder_exists })
             })
-            .collect());
-        (hits, partial)
-    }
+            .collect()
+    });
+    hits.sort_by(|a, b| b.acc.score.total_cmp(&a.acc.score).then(b.mtime_ms.cmp(&a.mtime_ms)).then(a.sid.cmp(&b.sid)));
+    (hits, partial)
 }
 
-fn w_history(out: &mut String, hits: &[HistHit], partial: bool) {
+fn w_history(out: &mut String, hits: &[HistHit], partial: bool, n: &Query) {
     out.push_str(", \"history\": [");
     for (i, h) in hits.iter().enumerate() {
         if i > 0 {
@@ -1506,8 +1852,10 @@ fn w_history(out: &mut String, hits: &[HistHit], partial: bool) {
         w_str(out, &h.project);
         out.push_str(", \"title\": ");
         w_str(out, &h.title);
-        out.push_str(&format!(", \"mtime_ms\": {}, \"count\": {}, \"snippets\": ", h.mtime_ms, h.acc.count));
-        w_snips(out, &h.acc);
+        out.push_str(&format!(", \"mtime_ms\": {}, \"count\": {}", h.mtime_ms, h.acc.count));
+        w_rank(out, &h.acc, n);
+        out.push_str(", \"snippets\": ");
+        w_snips(out, &h.acc, n);
         out.push_str(&format!(", \"folder_exists\": {}}}", h.folder_exists));
     }
     out.push_str(&format!("], \"history_partial\": {}", partial));
@@ -1550,7 +1898,7 @@ fn w_val(out: &mut String, v: &Value) {
     }
 }
 
-fn w_results(out: &mut String, results: &[(String, Acc)]) {
+fn w_results(out: &mut String, results: &[(String, Acc)], n: &Query) {
     out.push('[');
     for (i, (addr, acc)) in results.iter().enumerate() {
         if i > 0 {
@@ -1558,17 +1906,36 @@ fn w_results(out: &mut String, results: &[(String, Acc)]) {
         }
         out.push_str("{\"address\": ");
         w_str(out, addr);
-        out.push_str(&format!(", \"count\": {}, \"snippets\": ", acc.count));
-        w_snips(out, acc);
+        out.push_str(&format!(", \"count\": {}", acc.count));
+        w_rank(out, acc, n);
+        out.push_str(", \"snippets\": ");
+        w_snips(out, acc, n);
         out.push('}');
     }
     out.push(']');
 }
 
-/// `[{"role", "text", "ts"}, ...]`, newest first.
-fn w_snips(out: &mut String, acc: &Acc) {
+/// `, "score": 12345.678, "terms_matched": [...]`
+fn w_rank(out: &mut String, acc: &Acc, n: &Query) {
+    out.push_str(&format!(", \"score\": {:.3}, \"terms_matched\": ", acc.score));
+    w_terms(out, &n.term_texts(acc.matched));
+}
+
+fn w_terms(out: &mut String, xs: &[&str]) {
     out.push('[');
-    for (j, s) in acc.snips.iter().rev().enumerate() {
+    for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        w_str(out, x);
+    }
+    out.push(']');
+}
+
+/// `[{"role", "text", "ts", "terms"}, ...]`, most terms first, then newest first.
+fn w_snips(out: &mut String, acc: &Acc, n: &Query) {
+    out.push('[');
+    for (j, s) in acc.best_snips().enumerate() {
         if j > 0 {
             out.push_str(", ");
         }
@@ -1578,6 +1945,8 @@ fn w_snips(out: &mut String, acc: &Acc) {
         w_str(out, &s.text);
         out.push_str(", \"ts\": ");
         w_val(out, &s.ts);
+        out.push_str(", \"terms\": ");
+        w_terms(out, &n.term_texts(s.terms));
         out.push('}');
     }
     out.push(']');
@@ -1952,9 +2321,9 @@ fn find_hc() -> String {
     Path::new(&base).join("Programs").join("herdr-core").join("hc.exe").to_string_lossy().into_owned()
 }
 
-fn acc_to_value(addr: &str, acc: &Acc) -> Value {
+fn acc_to_value(addr: &str, acc: &Acc, n: &Query) -> Value {
     let mut s = String::new();
-    w_results(&mut s, &[(addr.to_string(), Acc { count: acc.count, snips: acc.snips.clone() })]);
+    w_results(&mut s, &[(addr.to_string(), acc.clone())], n);
     let mut v: Vec<Value> = serde_json::from_str(&s).unwrap();
     v.pop().unwrap()
 }
@@ -1962,9 +2331,10 @@ fn acc_to_value(addr: &str, acc: &Acc) -> Value {
 fn main_hc(q: &str, hc_arg: Option<&str>, hist: Option<HistOpts>, start: Instant) -> i32 {
     // closed sessions are searched on their own threads, alongside the live search
     let hist_max = hist.map_or(0, |o| o.max);
+    let n = std::sync::Arc::new(Query::new(q));
     let hist = hist.map(|o| {
-        let q = q.to_string();
-        std::thread::spawn(move || search_history(&q, o, start, &HashSet::new()))
+        let n = n.clone();
+        std::thread::spawn(move || search_history(&n, o, start, &HashSet::new()))
     });
     let hc = hc_arg.map(String::from).unwrap_or_else(find_hc);
     let ls: Value = match run_cmd(&[hc.clone(), "ls".into(), "--json".into()], HC_TIMEOUT).and_then(|(_, o)| serde_json::from_str(&o).ok()) {
@@ -2013,8 +2383,8 @@ fn main_hc(q: &str, hc_arg: Option<&str>, hist: Option<HistOpts>, start: Instant
         .par_iter()
         .map(|(machine, g)| {
             if machine.is_empty() {
-                let (res, skip, sids) = search_agents(q, g);
-                (res.iter().map(|(a, acc)| acc_to_value(a, acc)).collect(), skip, vec![], sids)
+                let (res, skip, sids) = search_agents(&n, g);
+                (res.iter().map(|(a, acc)| acc_to_value(a, acc, &n)).collect(), skip, vec![], sids)
             } else {
                 let (mut res, skip, down) = search_remote(&hc, machine, q, g);
                 let fix = |a: &str| format!("{}/{}", machine, a);
@@ -2036,13 +2406,17 @@ fn main_hc(q: &str, hc_arg: Option<&str>, hist: Option<HistOpts>, start: Instant
         unreachable.extend(u);
         live_sids.extend(l);
     }
+    // best first (a remote agent-search older than ranking sends no score: 0); ties: newest
+    // matching message, then address
+    let score = |r: &Value| r.get("score").and_then(Value::as_f64).unwrap_or(0.0);
     let key = |r: &Value| -> String {
         r.get("snippets")
             .and_then(Value::as_array)
             .map(|ss| ss.iter().filter_map(|s| s.get("ts").and_then(Value::as_str)).max().unwrap_or("").to_string())
             .unwrap_or_default()
     };
-    results.sort_by(|a, b| key(b).cmp(&key(a)));
+    let addr = |r: &Value| r.get("address").and_then(Value::as_str).unwrap_or("").to_string();
+    results.sort_by(|a, b| score(b).total_cmp(&score(a)).then_with(|| key(b).cmp(&key(a))).then_with(|| addr(a).cmp(&addr(b))));
     let mut out = String::from("{\"results\": ");
     w_val(&mut out, &Value::Array(results));
     out.push_str(", \"skipped\": ");
@@ -2053,7 +2427,7 @@ fn main_hc(q: &str, hc_arg: Option<&str>, hist: Option<HistOpts>, start: Instant
         let (mut hits, partial) = h.join().unwrap_or_else(|_| (vec![], true));
         hits.retain(|x| !live_sids.contains(&x.sid)); // live agents show above, not as history
         hits.truncate(hist_max);
-        w_history(&mut out, &hits, partial);
+        w_history(&mut out, &hits, partial, &n);
     }
     out.push('}');
     emit(&out)
@@ -2061,10 +2435,11 @@ fn main_hc(q: &str, hc_arg: Option<&str>, hist: Option<HistOpts>, start: Instant
 
 /// `--history-only`: no hc, no live agents; the output has the same shape.
 fn main_history_only(q: &str, opts: HistOpts, start: Instant) -> i32 {
-    let (mut hits, partial) = search_history(q, opts, start, &HashSet::new());
+    let n = Query::new(q);
+    let (mut hits, partial) = search_history(&n, opts, start, &HashSet::new());
     hits.truncate(opts.max);
     let mut out = String::from("{\"results\": [], \"skipped\": [], \"unreachable\": []");
-    w_history(&mut out, &hits, partial);
+    w_history(&mut out, &hits, partial, &n);
     out.push('}');
     emit(&out)
 }
@@ -2131,9 +2506,10 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let (results, skipped, _) = search_agents(&args[2], &agents);
+            let n = Query::new(&args[2]);
+            let (results, skipped, _) = search_agents(&n, &agents);
             let mut out = String::from("{\"results\": ");
-            w_results(&mut out, &results);
+            w_results(&mut out, &results, &n);
             out.push_str(", \"skipped\": ");
             w_list(&mut out, &skipped);
             out.push('}');
