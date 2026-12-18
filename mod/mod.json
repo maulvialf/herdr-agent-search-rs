@@ -1,0 +1,1 @@
+{ "place": "none", "title": "Agent search", "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 760, "height": 0.8 }, "palette": [{ "title": "Search agents", "command": "mod.open", "args": { "name": "agent-search" }, "words": "find grep string unread" }] }
