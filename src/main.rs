@@ -1,6 +1,7 @@
 //! agent-search: drop-in Rust replacement for herdr-agent-search's search.py.
 //!
-//! Usage: agent-search [--supersede] <query> [hc path]
+//! Usage: agent-search [--supersede] [--no-history | --history-only] [--history-max N]
+//!                     [--history-budget-ms N] <query> [hc path]
 //!        agent-search --agents <query> <agents-json>
 //!        agent-search --cancel-search [--supersede]
 //!        agent-search --version
@@ -11,6 +12,9 @@
 //! SIGTERM/SIGINT/SIGHUP kills its own `hc` children, drops its pidfile and dies by that signal.
 //! Output JSON is the same as search.py:
 //!   {"results": [{"address", "count", "snippets": [{"role", "text", "ts"}]}], "skipped": [...], "unreachable": [...]}
+//! plus, unless --no-history, the closed Claude Code sessions of this machine that match:
+//!   "history": [{"session_id", "cwd", "project", "title", "mtime_ms", "count", "snippets", "folder_exists"}],
+//!   "history_partial": bool
 //!
 //! Design: all agents' transcripts are resolved in one pass (one walk of ~/.claude/projects, one
 //! query per sqlite DB), every transcript is split into ~1 MiB line-aligned chunks, and chunks are
@@ -831,10 +835,11 @@ fn mtime(m: &fs::Metadata) -> SystemTime {
     m.modified().unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-fn resolve_claude(home: &Path, agents: &[(&String, &Value)], plans: &mut [Plan]) {
+/// Resolves the Claude agents' transcripts; returns their session ids (for the history dedupe).
+fn resolve_claude(home: &Path, agents: &[(&String, &Value)], plans: &mut [Plan]) -> HashSet<String> {
     let idx: Vec<usize> = (0..agents.len()).filter(|&i| agents[i].1.get("kind").and_then(Value::as_str) == Some("claude")).collect();
     if idx.is_empty() {
-        return;
+        return HashSet::new();
     }
     let sess = home.join(".claude").join("sessions");
     let sids: Vec<(usize, Option<String>)> = idx
@@ -893,12 +898,17 @@ fn resolve_claude(home: &Path, agents: &[(&String, &Value)], plans: &mut [Plan])
             }
         }
     }
+    let mut live = HashSet::new();
     for (i, sid) in sids {
+        if let Some(s) = &sid {
+            live.insert(s.clone());
+        }
         plans[i] = match sid.and_then(|s| best.get(&format!("{}.jsonl", s))) {
             Some((p, m)) if m.is_file() => Plan::File(Kind::Claude, p.clone(), m.len()),
             _ => Plan::Skip,
         };
     }
+    live
 }
 
 /// Per-agent pick of "newest row with this folder, updated since the terminal started".
@@ -1016,13 +1026,13 @@ enum Task {
     OpenCode(usize, String),
 }
 
-/// {address: agent} -> (results [(address, Acc)], skipped addresses)
-fn search_agents(q: &str, agents: &Map<String, Value>) -> (Vec<(String, Acc)>, Vec<String>) {
+/// {address: agent} -> (results [(address, Acc)], skipped addresses, live Claude session ids)
+fn search_agents(q: &str, agents: &Map<String, Value>) -> (Vec<(String, Acc)>, Vec<String>, HashSet<String>) {
     let n = Needle::new(q);
     let home = home_dir();
     let list: Vec<(&String, &Value)> = agents.iter().collect();
     let mut plans: Vec<Plan> = (0..list.len()).map(|_| Plan::Skip).collect();
-    resolve_claude(&home, &list, &mut plans);
+    let live_sids = resolve_claude(&home, &list, &mut plans);
     resolve_codex(&home, &list, &mut plans);
     let ocdb = resolve_opencode(&home, &list, &mut plans);
 
@@ -1074,7 +1084,384 @@ fn search_agents(q: &str, agents: &Map<String, Value>) -> (Vec<(String, Acc)>, V
             Some(_) => {}
         }
     }
-    (results, skipped)
+    (results, skipped, live_sids)
+}
+
+// ============================================================ history (closed Claude sessions)
+
+/// Options for the search of closed Claude Code sessions on this machine.
+#[derive(Clone, Copy)]
+struct HistOpts {
+    /// at most this many sessions are returned
+    max: usize,
+    /// time allowed for the transcript scan, from process start
+    budget: Duration,
+}
+
+const HISTORY_MAX: usize = 50;
+const HISTORY_BUDGET_MS: u64 = 1500;
+const TITLE_CHARS: usize = 80;
+
+/// One top-level transcript: ~/.claude/projects/<encoded cwd>/<session id>.jsonl
+struct HistFile {
+    sid: String,
+    path: PathBuf,
+    len: u64,
+    mtime_ms: u64,
+}
+
+struct HistHit {
+    sid: String,
+    cwd: String,
+    project: String,
+    title: String,
+    mtime_ms: u64,
+    acc: Acc,
+    folder_exists: bool,
+}
+
+/// Top-level session transcripts (depth 2 only: never `<uuid>/subagents/...`), newest first.
+/// A session id found in two project folders keeps its newest file.
+fn history_files(home: &Path) -> Vec<HistFile> {
+    let projects = home.join(".claude").join("projects");
+    let dirs: Vec<PathBuf> = fs::read_dir(&projects)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    let found: Vec<Vec<HistFile>> = dirs
+        .par_iter()
+        .map(|d| {
+            let mut v = Vec::new();
+            let Ok(rd) = fs::read_dir(d) else { return v };
+            for e in rd.flatten() {
+                let name = e.file_name();
+                let Some(sid) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) else { continue };
+                if sid.is_empty() || sid.starts_with('.') {
+                    continue;
+                }
+                // DirEntry metadata does not follow symlinks: only regular files
+                let Ok(m) = e.metadata() else { continue };
+                if !m.is_file() {
+                    continue;
+                }
+                let mtime_ms = mtime(&m).duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                v.push(HistFile { sid: sid.to_string(), path: e.path(), len: m.len(), mtime_ms });
+            }
+            v
+        })
+        .collect();
+    let mut files: Vec<HistFile> = found.into_iter().flatten().collect();
+    files.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms).then_with(|| a.sid.cmp(&b.sid)));
+    let mut seen = HashSet::new();
+    files.retain(|f| seen.insert(f.sid.clone()));
+    files
+}
+
+/// (running, stale): session ids in ~/.claude/sessions/<pid>.json whose pid is alive (a running
+/// session must not be resumed a second time), and how many entries name a dead pid.
+fn running_claude_sids(home: &Path) -> (HashSet<String>, usize) {
+    let mut out = HashSet::new();
+    let mut stale = 0;
+    let Ok(rd) = fs::read_dir(home.join(".claude").join("sessions")) else { return (out, 0) };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.strip_suffix(".json")).and_then(|p| p.parse::<i32>().ok()) else {
+            continue;
+        };
+        if !pid_alive(pid) {
+            stale += 1;
+            continue;
+        }
+        let sid = fs::read(e.path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.get("sessionId").and_then(Value::as_str).map(String::from));
+        if let Some(s) = sid {
+            out.insert(s);
+        }
+    }
+    (out, stale)
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: i32) -> bool {
+    false
+}
+
+/// Claude's project folder name for a cwd: every char that is not ASCII alphanumeric becomes '-'.
+fn encode_project(cwd: &str) -> String {
+    cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+/// Whitespace collapsed, cut to TITLE_CHARS chars with an ellipsis.
+fn short_title(s: &str) -> String {
+    let mut out = String::new();
+    let mut n = 0;
+    for w in s.split(py_space).filter(|w| !w.is_empty()) {
+        for c in (if out.is_empty() { "" } else { " " }).chars().chain(w.chars()) {
+            if n == TITLE_CHARS {
+                out.push('…');
+                return out;
+            }
+            out.push(c);
+            n += 1;
+        }
+    }
+    out
+}
+
+/// Text of a user record that a person typed (not a meta record, tool result or <command> tag).
+fn user_text(rec: &Map<String, Value>) -> Option<String> {
+    if rec.get("type").and_then(Value::as_str) != Some("user") || rec.get("isMeta").is_some_and(truthy) || rec.get("isCompactSummary").is_some_and(truthy) {
+        return None;
+    }
+    let content = rec.get("message")?.as_object()?.get("content")?;
+    let text = match content {
+        Value::String(s) => s.as_str(),
+        Value::Array(blocks) => blocks.iter().find_map(|b| {
+            let b = b.as_object()?;
+            (b.get("type").and_then(Value::as_str) == Some("text")).then(|| b.get("text").and_then(Value::as_str)).flatten()
+        })?,
+        _ => return None,
+    };
+    let t = text.trim_start();
+    (!t.is_empty() && !t.starts_with('<')).then(|| short_title(t))
+}
+
+/// Complete JSON objects on the lines of `buf` that contain `key` (last occurrence first).
+fn title_in(buf: &[u8]) -> Option<String> {
+    // custom title (set by the person) wins over the AI title, then an old-style summary
+    for (key, field) in [(&b"\"customTitle\":"[..], "customTitle"), (b"\"aiTitle\":", "aiTitle"), (b"\"type\":\"summary\"", "summary")] {
+        let hits: Vec<usize> = memmem::find_iter(buf, key).collect();
+        for &p in hits.iter().rev() {
+            let ls = memrchr(b'\n', &buf[..p]).map_or(0, |i| i + 1);
+            let le = memchr(b'\n', &buf[p..]).map_or(buf.len(), |i| p + i);
+            if let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(&buf[ls..le]) {
+                if let Some(t) = rec.get(field).and_then(Value::as_str).map(short_title).filter(|t| !t.is_empty()) {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// (cwd, title) of a transcript, from bounded reads: the first 1 MiB (cwd, first user message,
+/// title) and up to the last 2 MiB, newest window first (title records are appended over time).
+fn history_meta(f: &HistFile) -> (String, String) {
+    const HEAD: usize = 1 << 20;
+    const TAIL_WINDOWS: u64 = 2;
+    let fallback = || f.sid.chars().take(8).collect::<String>();
+    let Ok(file) = File::open(&f.path) else { return (String::new(), fallback()) };
+    let mut head = Vec::new();
+    let _ = read_more(&file, &mut head, 0, HEAD);
+    // tail windows (skipped when the head already covers the file)
+    let mut title = None;
+    let mut end = f.len;
+    for _ in 0..TAIL_WINDOWS {
+        if end <= head.len() as u64 {
+            break;
+        }
+        let s = end.saturating_sub(CHUNK).max(head.len() as u64);
+        let mut win = Vec::new();
+        if read_more(&file, &mut win, s, (end - s) as usize).is_err() {
+            break;
+        }
+        title = title_in(&win);
+        if title.is_some() {
+            break;
+        }
+        end = s;
+    }
+    if title.is_none() {
+        title = title_in(&head);
+    }
+    // cwd candidates and the first typed user message, from the head's complete lines
+    let complete = if head.len() < HEAD { head.len() } else { memrchr(b'\n', &head).unwrap_or(0) };
+    let dir_name = f.path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut cwds: Vec<String> = Vec::new();
+    let mut first_user = None;
+    for line in head[..complete].split(|&b| b == b'\n') {
+        let cheap_cwd = memmem::find(line, b"\"cwd\":").is_some() || memmem::find(line, b"\"relocatedCwd\":").is_some();
+        let cheap_user = first_user.is_none() && memmem::find(line, b"\"type\":\"user\"").is_some();
+        if !cheap_cwd && !cheap_user {
+            continue;
+        }
+        let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(line) else { continue };
+        for k in ["cwd", "relocatedCwd"] {
+            if let Some(c) = rec.get(k).and_then(Value::as_str).filter(|c| !c.is_empty()) {
+                if cwds.len() < 16 && !cwds.iter().any(|x| x == c) {
+                    cwds.push(c.to_string());
+                }
+            }
+        }
+        if first_user.is_none() {
+            first_user = user_text(&rec);
+        }
+        if first_user.is_some() && cwds.iter().any(|c| encode_project(c) == dir_name) {
+            break;
+        }
+    }
+    // Claude finds a session by the folder it was started in: prefer the cwd that encodes to the
+    // transcript's project folder.
+    let cwd = cwds.iter().find(|c| encode_project(c) == dir_name).or(cwds.first()).cloned().unwrap_or_default();
+    (cwd, title.or(first_user).unwrap_or_else(fallback))
+}
+
+/// Search the closed Claude sessions of this machine, newest first, until `opts.max` matching
+/// sessions are known, every transcript is read, or the time budget runs out (then partial).
+/// Sessions in `exclude`, and sessions of running Claude processes, are left out.
+fn search_history(q: &str, opts: HistOpts, start: Instant, exclude: &HashSet<String>) -> (Vec<HistHit>, bool) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+    use std::sync::Mutex;
+    let deadline = start + opts.budget;
+    let home = home_dir();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("history-{}", i)).build() else {
+        return (vec![], false);
+    };
+    {
+        let n = Needle::new(q);
+        let (mut skip, stale) = running_claude_sids(&home);
+        skip.extend(exclude.iter().cloned());
+        // the caller drops live agents' sessions afterwards; those come from ~/.claude/sessions
+        // entries, so fetch one more per entry whose pid looked dead, then cut to opts.max
+        let max = opts.max.saturating_add(stale.min(64));
+        let mut files = pool.install(|| history_files(&home));
+        files.retain(|f| !skip.contains(&f.sid));
+        if max == 0 || files.is_empty() {
+            return (vec![], false);
+        }
+        // chunk tasks in file order (newest file first)
+        let mut tasks: Vec<(usize, u64, u64)> = Vec::new();
+        let mut first_task = Vec::with_capacity(files.len());
+        for (fi, f) in files.iter().enumerate() {
+            first_task.push(tasks.len());
+            let mut s = 0;
+            while s < f.len {
+                let e = (s + CHUNK).min(f.len);
+                tasks.push((fi, s, e));
+                s = e;
+            }
+        }
+        first_task.push(tasks.len());
+        let remaining: Vec<AtomicUsize> = (0..files.len()).map(|fi| AtomicUsize::new(first_task[fi + 1] - first_task[fi])).collect();
+        let counts: Vec<AtomicU64> = (0..files.len()).map(|_| AtomicU64::new(0)).collect();
+        let failed: Vec<AtomicBool> = (0..files.len()).map(|_| AtomicBool::new(false)).collect();
+        let results: Vec<Mutex<Option<Acc>>> = (0..tasks.len()).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let timed_out = AtomicBool::new(false);
+        // frontier: files [0, at) are complete; `matched` of them have a hit
+        let frontier = Mutex::new((0usize, 0usize));
+        let advance = || {
+            let mut fr = frontier.lock().unwrap_or_else(|e| e.into_inner());
+            while fr.0 < files.len() && remaining[fr.0].load(SeqCst) == 0 {
+                if !failed[fr.0].load(SeqCst) && counts[fr.0].load(SeqCst) > 0 {
+                    fr.1 += 1;
+                }
+                fr.0 += 1;
+            }
+            if fr.1 >= max {
+                stop.store(true, SeqCst);
+            }
+        };
+        advance(); // empty files at the front
+        // called from this thread, which is not a worker of `pool`
+        pool.broadcast(|_| loop {
+            if stop.load(SeqCst) {
+                break;
+            }
+            let t = next.fetch_add(1, SeqCst);
+            if t >= tasks.len() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                timed_out.store(true, SeqCst);
+                stop.store(true, SeqCst);
+                break;
+            }
+            let (fi, s, e) = tasks[t];
+            match search_chunk(&n, Kind::Claude, &files[fi].path, s, e) {
+                Ok(acc) => {
+                    counts[fi].fetch_add(acc.count, SeqCst);
+                    *results[t].lock().unwrap_or_else(|e| e.into_inner()) = Some(acc);
+                }
+                Err(_) => failed[fi].store(true, SeqCst),
+            }
+            if remaining[fi].fetch_sub(1, SeqCst) == 1 {
+                advance();
+            }
+        });
+        let partial = timed_out.load(SeqCst);
+        // merge each file's chunks in file order; a file cut off by the budget keeps what was read
+        let mut picked: Vec<(usize, Acc)> = Vec::new();
+        for (fi, _) in files.iter().enumerate() {
+            if picked.len() >= max {
+                break;
+            }
+            if failed[fi].load(SeqCst) || counts[fi].load(SeqCst) == 0 {
+                continue;
+            }
+            let mut acc = Acc::default();
+            for slot in &results[first_task[fi]..first_task[fi + 1]] {
+                if let Some(a) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    acc.merge(a);
+                }
+            }
+            picked.push((fi, acc));
+        }
+        let hits: Vec<HistHit> = pool.install(|| picked
+            .into_par_iter()
+            .map(|(fi, acc)| {
+                let f = &files[fi];
+                let (cwd, title) = history_meta(f);
+                let project = Path::new(&cwd)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| if cwd.is_empty() { "?".into() } else { cwd.clone() });
+                let folder_exists = !cwd.is_empty() && Path::new(&cwd).is_dir();
+                HistHit { sid: f.sid.clone(), cwd, project, title, mtime_ms: f.mtime_ms, acc, folder_exists }
+            })
+            .collect());
+        (hits, partial)
+    }
+}
+
+fn w_history(out: &mut String, hits: &[HistHit], partial: bool) {
+    out.push_str(", \"history\": [");
+    for (i, h) in hits.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str("{\"session_id\": ");
+        w_str(out, &h.sid);
+        out.push_str(", \"cwd\": ");
+        w_str(out, &h.cwd);
+        out.push_str(", \"project\": ");
+        w_str(out, &h.project);
+        out.push_str(", \"title\": ");
+        w_str(out, &h.title);
+        out.push_str(&format!(", \"mtime_ms\": {}, \"count\": {}, \"snippets\": ", h.mtime_ms, h.acc.count));
+        w_snips(out, &h.acc);
+        out.push_str(&format!(", \"folder_exists\": {}}}", h.folder_exists));
+    }
+    out.push_str(&format!("], \"history_partial\": {}", partial));
 }
 
 // ============================================================ JSON output (json.dump(ensure_ascii=False) style)
@@ -1122,20 +1509,27 @@ fn w_results(out: &mut String, results: &[(String, Acc)]) {
         }
         out.push_str("{\"address\": ");
         w_str(out, addr);
-        out.push_str(&format!(", \"count\": {}, \"snippets\": [", acc.count));
-        for (j, s) in acc.snips.iter().rev().enumerate() {
-            if j > 0 {
-                out.push_str(", ");
-            }
-            out.push_str("{\"role\": ");
-            w_str(out, s.role);
-            out.push_str(", \"text\": ");
-            w_str(out, &s.text);
-            out.push_str(", \"ts\": ");
-            w_val(out, &s.ts);
-            out.push('}');
+        out.push_str(&format!(", \"count\": {}, \"snippets\": ", acc.count));
+        w_snips(out, acc);
+        out.push('}');
+    }
+    out.push(']');
+}
+
+/// `[{"role", "text", "ts"}, ...]`, newest first.
+fn w_snips(out: &mut String, acc: &Acc) {
+    out.push('[');
+    for (j, s) in acc.snips.iter().rev().enumerate() {
+        if j > 0 {
+            out.push_str(", ");
         }
-        out.push_str("]}");
+        out.push_str("{\"role\": ");
+        w_str(out, s.role);
+        out.push_str(", \"text\": ");
+        w_str(out, &s.text);
+        out.push_str(", \"ts\": ");
+        w_val(out, &s.ts);
+        out.push('}');
     }
     out.push(']');
 }
@@ -1516,7 +1910,13 @@ fn acc_to_value(addr: &str, acc: &Acc) -> Value {
     v.pop().unwrap()
 }
 
-fn main_hc(q: &str, hc_arg: Option<&str>) -> i32 {
+fn main_hc(q: &str, hc_arg: Option<&str>, hist: Option<HistOpts>, start: Instant) -> i32 {
+    // closed sessions are searched on their own threads, alongside the live search
+    let hist_max = hist.map_or(0, |o| o.max);
+    let hist = hist.map(|o| {
+        let q = q.to_string();
+        std::thread::spawn(move || search_history(&q, o, start, &HashSet::new()))
+    });
     let hc = hc_arg.map(String::from).unwrap_or_else(find_hc);
     let ls: Value = match run_cmd(&[hc.clone(), "ls".into(), "--json".into()], HC_TIMEOUT).and_then(|(_, o)| serde_json::from_str(&o).ok()) {
         Some(v) => v,
@@ -1558,12 +1958,14 @@ fn main_hc(q: &str, hc_arg: Option<&str>) -> i32 {
             }
         }
     }
-    let outs: Vec<(Vec<Value>, Vec<String>, Vec<String>)> = groups
+    /// per machine: (results, skipped, unreachable, live Claude session ids)
+    type GroupOut = (Vec<Value>, Vec<String>, Vec<String>, HashSet<String>);
+    let outs: Vec<GroupOut> = groups
         .par_iter()
         .map(|(machine, g)| {
             if machine.is_empty() {
-                let (res, skip) = search_agents(q, g);
-                (res.iter().map(|(a, acc)| acc_to_value(a, acc)).collect(), skip, vec![])
+                let (res, skip, sids) = search_agents(q, g);
+                (res.iter().map(|(a, acc)| acc_to_value(a, acc)).collect(), skip, vec![], sids)
             } else {
                 let (mut res, skip, down) = search_remote(&hc, machine, q, g);
                 let fix = |a: &str| format!("{}/{}", machine, a);
@@ -1572,16 +1974,18 @@ fn main_hc(q: &str, hc_arg: Option<&str>) -> i32 {
                         *a = fix(a);
                     }
                 }
-                (res, skip.iter().map(|a| fix(a)).collect(), down.iter().map(|a| fix(a)).collect())
+                (res, skip.iter().map(|a| fix(a)).collect(), down.iter().map(|a| fix(a)).collect(), HashSet::new())
             }
         })
         .collect();
     let mut results = Vec::new();
     let mut unreachable = Vec::new();
-    for (r, s, u) in outs {
+    let mut live_sids = HashSet::new();
+    for (r, s, u, l) in outs {
         results.extend(r);
         skipped.extend(s);
         unreachable.extend(u);
+        live_sids.extend(l);
     }
     let key = |r: &Value| -> String {
         r.get("snippets")
@@ -1596,6 +2000,22 @@ fn main_hc(q: &str, hc_arg: Option<&str>) -> i32 {
     w_list(&mut out, &skipped);
     out.push_str(", \"unreachable\": ");
     w_list(&mut out, &unreachable);
+    if let Some(h) = hist {
+        let (mut hits, partial) = h.join().unwrap_or_else(|_| (vec![], true));
+        hits.retain(|x| !live_sids.contains(&x.sid)); // live agents show above, not as history
+        hits.truncate(hist_max);
+        w_history(&mut out, &hits, partial);
+    }
+    out.push('}');
+    emit(&out)
+}
+
+/// `--history-only`: no hc, no live agents; the output has the same shape.
+fn main_history_only(q: &str, opts: HistOpts, start: Instant) -> i32 {
+    let (mut hits, partial) = search_history(q, opts, start, &HashSet::new());
+    hits.truncate(opts.max);
+    let mut out = String::from("{\"results\": [], \"skipped\": [], \"unreachable\": []");
+    w_history(&mut out, &hits, partial);
     out.push('}');
     emit(&out)
 }
@@ -1609,6 +2029,7 @@ fn emit(s: &str) -> i32 {
 }
 
 fn main() {
+    let start = Instant::now();
     supersede::install_signal_thread(); // before any other thread exists
     let mut args: Vec<String> = std::env::args().collect();
     let flags: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
@@ -1623,9 +2044,32 @@ fn main() {
         }
         _ => {}
     }
-    // `--supersede <query> [hc]`; a lone `--supersede` is a query, as in search.py
-    if args.len() >= 3 && args[1] == "--supersede" {
+    // Leading flags, each only when a query still follows it (a lone `--supersede` is a query, as
+    // in search.py): --supersede, --no-history, --history-only, --history-max N,
+    // --history-budget-ms N.
+    let mut supersede = false;
+    let mut history = true;
+    let mut history_only = false;
+    let mut hopts = HistOpts { max: HISTORY_MAX, budget: Duration::from_millis(HISTORY_BUDGET_MS) };
+    loop {
+        let num = |i: usize| args.get(i).and_then(|v| v.parse::<u64>().ok());
+        match args.get(1).map(String::as_str) {
+            Some("--supersede") if args.len() >= 3 => supersede = true,
+            Some("--no-history") if args.len() >= 3 => history = false,
+            Some("--history-only") if args.len() >= 3 => history_only = true,
+            Some("--history-max") if args.len() >= 4 && num(2).is_some() => {
+                hopts.max = num(2).unwrap() as usize;
+                args.remove(1);
+            }
+            Some("--history-budget-ms") if args.len() >= 4 && num(2).is_some() => {
+                hopts.budget = Duration::from_millis(num(2).unwrap());
+                args.remove(1);
+            }
+            _ => break,
+        }
         args.remove(1);
+    }
+    if supersede {
         supersede::kill_previous();
         supersede::claim();
     }
@@ -1638,7 +2082,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let (results, skipped) = search_agents(&args[2], &agents);
+            let (results, skipped, _) = search_agents(&args[2], &agents);
             let mut out = String::from("{\"results\": ");
             w_results(&mut out, &results);
             out.push_str(", \"skipped\": ");
@@ -1646,10 +2090,11 @@ fn main() {
             out.push('}');
             emit(&out)
         }
-        Some(q) if q != "--agents" => main_hc(q, args.get(2).map(String::as_str)),
+        Some(q) if q != "--agents" && history_only => main_history_only(q, hopts, start),
+        Some(q) if q != "--agents" => main_hc(q, args.get(2).map(String::as_str), history.then_some(hopts), start),
         _ => {
             eprintln!(
-                "usage: agent-search [--supersede] <query> [hc path]\n       agent-search --agents <query> <agents-json>\n       agent-search --cancel-search [--supersede]\n       agent-search --version"
+                "usage: agent-search [--supersede] [--no-history | --history-only] [--history-max N] [--history-budget-ms N] <query> [hc path]\n       agent-search --agents <query> <agents-json>\n       agent-search --cancel-search [--supersede]\n       agent-search --version"
             );
             2
         }

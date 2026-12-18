@@ -2,7 +2,9 @@
 // on you, then unread ones (finished while you weren't looking), then working
 // and idle. Type to filter agents by name, and to search the transcripts of
 // every Claude Code, Codex and OpenCode agent for the text.
-// ↑/↓ and Enter jump to the agent, Esc closes.
+// ↑/↓ and Enter jump to the agent, Esc closes. Closed Claude Code sessions on
+// this Mac that match show under "History"; Enter resumes one
+// (`claude --resume <id>`) in a new space named after its project folder.
 //
 // Transcript search runs the native `agent-search` binary (a Rust port of the
 // original search.py) installed beside this file. Remote machines need the same
@@ -11,7 +13,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, terminals, run, exec, home, appHome, checking, readTextFile, theme, settings, props, closeOverlay } from "herdr";
+import { agents, terminals, run, exec, home, appHome, checking, readTextFile, knownAgents, theme, settings, props, closeOverlay } from "herdr";
 
 const SECTIONS = [
   ["blocked", "Needs you"],
@@ -20,7 +22,8 @@ const SECTIONS = [
   ["idle", "Idle"],
 ];
 const ROLE = { you: "you", claude: "claude", codex: "codex", opencode: "opencode", tool: "tool", result: "output" };
-const H = { head: 28, agent: 34, hit: 56, note: 30 };
+const H = { head: 28, agent: 34, hit: 56, hist: 56, note: 30 };
+const PICKABLE = new Set(["agent", "hit", "hist"]);
 const LIST_MAX = 460;
 
 function ago(ms) {
@@ -67,6 +70,9 @@ export default class AgentSearch extends View {
     this.scroll = 0;
     this.seq = 0;
     this.hits = null; // null: not searched for this filter yet
+    this.history = []; // closed Claude sessions that match (agent-search "history")
+    this.historyPartial = false;
+    this.claudeRun = ["claude"]; // how Herdr starts Claude Code (knownAgents), for --resume
     this.searching = false;
     this.inFlight = 0; // searches started and not yet returned
     this.error = null;
@@ -83,6 +89,18 @@ export default class AgentSearch extends View {
     this.input.focus();
     cx.timer.after(400, () => this.input.focus());
     this.loadDemo(cx);
+    this.loadClaudeRun();
+  }
+
+  // The argv Herdr uses to start Claude Code on this machine; resuming appends to it.
+  loadClaudeRun() {
+    if (checking()) return;
+    knownAgents({ on: null })
+      .then((list) => {
+        const c = (list ?? []).find((a) => a.key === "claude");
+        if (Array.isArray(c?.run) && c.run.length) this.claudeRun = c.run;
+      })
+      .catch(() => {});
   }
 
   // Demo mode, for screenshots: with a demo.json beside this file, the list
@@ -115,6 +133,8 @@ export default class AgentSearch extends View {
     const seq = ++this.seq;
     const q = this.filter.trim();
     this.hits = null;
+    this.history = [];
+    this.historyPartial = false;
     this.error = null;
     this.searching = q.length >= 2;
     // No new search will supersede the running one: stop it now.
@@ -130,7 +150,7 @@ export default class AgentSearch extends View {
     cx.timer.after(300, (cx) => {
       if (seq !== this.seq) return;
       cx.spawn(async (cx) => {
-        let hits = [], error = null, unreachable = [];
+        let hits = [], error = null, unreachable = [], history = [], historyPartial = false;
         this.inFlight++;
         try {
           const r = await runSearch(q);
@@ -138,6 +158,8 @@ export default class AgentSearch extends View {
             const d = JSON.parse(r.stdout);
             hits = d.results ?? [];
             unreachable = d.unreachable ?? [];
+            history = d.history ?? [];
+            historyPartial = Boolean(d.history_partial);
           }
           else error = (r.stderr || "search failed").trim().split("\n").pop();
         } catch (e) {
@@ -150,6 +172,8 @@ export default class AgentSearch extends View {
         this.hits = hits;
         this.error = error;
         this.unreachable = unreachable;
+        this.history = history;
+        this.historyPartial = historyPartial;
         this.searching = false;
         cx.notify();
       });
@@ -164,8 +188,16 @@ export default class AgentSearch extends View {
 
   go(r) {
     if (!r) return;
+    // A session whose folder is gone can't be resumed (Claude finds sessions by folder).
+    if (r.kind === "hist" && !r.h.folder_exists) return;
     this.close();
     if (this.demo) return;
+    if (r.kind === "hist") {
+      const h = r.h;
+      // machine "": this computer (the history is this Mac's), not the focused space's machine
+      run("space.new", { name: h.project, folder: h.cwd, argv: [...this.claudeRun, "--resume", h.session_id], machine: "", focus: true });
+      return;
+    }
     if (r.agent) run("pane.focus", { pane: r.agent.pane });
     else run("pane.focus", { terminal: r.address });
   }
@@ -210,11 +242,17 @@ export default class AgentSearch extends View {
       const s = h.snippets[0];
       out.push({ kind: "hit", agent: byAddr.get(h.address), address: h.address, where: where.get(h.address), count: h.count, snip: s });
     }
+    const hist = this.history ?? [];
+    if (hist.length || this.historyPartial) {
+      out.push({ kind: "head", label: "History", count: hist.length });
+      if (this.historyPartial) out.push({ kind: "note", text: "Showing the newest closed sessions searched in time; older ones were skipped." });
+      for (const h of hist) out.push({ kind: "hist", h, address: h.session_id, count: h.count, snip: h.snippets[0] });
+    }
     return out;
   }
 
   pickable() {
-    return this.rows().filter((r) => r.kind === "agent" || r.kind === "hit");
+    return this.rows().filter((r) => PICKABLE.has(r.kind));
   }
 
   glyph(t, st) {
@@ -261,6 +299,7 @@ export default class AgentSearch extends View {
         .child(div().flex_none().text_size(11).text_color(t.dim).child(whereOf(a)))
         .child(div().w(28).flex_none().text_right().text_size(11).text_color(t.dim).child(ago(a.since)));
     }
+    if (r.kind === "hist") return this.histRow(t, r, base);
     const s = r.snip;
     return base(`as-h-${r.address}`).h(H.hit).py(6).items_start()
       .child(div().pt(2).child(this.glyph(t, a?.status)))
@@ -281,10 +320,33 @@ export default class AgentSearch extends View {
       );
   }
 
+  // A closed Claude session: project, title, hit count, age, and its newest matching message.
+  histRow(t, r, base) {
+    const h = r.h, s = r.snip;
+    return base(`as-y-${h.session_id}`).h(H.hist).py(6).items_start()
+      .child(div().pt(2).w(12).flex_none().text_color(t.dim).child("↺"))
+      .child(
+        v_flex().flex_1().min_w(0).gap(3)
+          .child(
+            h_flex().gap(8).items_center()
+              .child(div().flex_none().max_w(180).truncate().text_color(t.foreground).font_semibold().child(h.project))
+              .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(h.title))
+              .when(!h.folder_exists, (el) => el.child(div().flex_none().text_size(11).text_color(t.blocked).child("folder no longer exists")))
+              .child(div().flex_none().text_size(11).text_color(t.dim).child(`${h.count}×`))
+              .child(div().w(28).flex_none().text_right().text_size(11).text_color(t.dim).child(ago(h.mtime_ms))),
+          )
+          .when(Boolean(s), (el) => el.child(
+            h_flex().gap(6).items_center().text_size(12).text_color(t.muted)
+              .child(div().flex_none().px(5).rounded(4).bg(t.hover).text_size(10.5).text_color(t.dim).child(ROLE[s.role] ?? s.role))
+              .child(this.marked(t, s.text)),
+          )),
+      );
+  }
+
   render() {
     const t = theme();
     const rows = this.rows();
-    const pickable = rows.filter((r) => r.kind === "agent" || r.kind === "hit");
+    const pickable = rows.filter((r) => PICKABLE.has(r.kind));
     this.at = Math.max(0, Math.min(this.at, pickable.length - 1));
     const sel = pickable[this.at];
 
@@ -355,6 +417,6 @@ export default class AgentSearch extends View {
             }))
           .children(rows.map((r, i) => (visible(i) ? place(this.row(t, r, r === sel), i) : null)).filter(Boolean)),
       )
-      .child(div().text_size(11).text_color(t.dim).child("↑↓ to move · Enter to jump · searches Claude Code, Codex and OpenCode transcripts on every connected machine"));
+      .child(div().text_size(11).text_color(t.dim).child("↑↓ to move · Enter to jump or resume · searches Claude Code, Codex and OpenCode transcripts on every connected machine, and closed Claude sessions here"));
   }
 }

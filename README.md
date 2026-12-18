@@ -2,14 +2,56 @@
 
 A Herdr mod: press Ctrl+K to see your agents (the ones waiting on you first), filter them by name,
 and search what every Claude Code, Codex and OpenCode agent said, on this machine and on every
-machine connected to Herdr. Enter jumps to the agent.
+machine connected to Herdr. Enter jumps to the agent. Closed Claude Code sessions on the Mac that
+runs Herdr are searched too, and Enter resumes one in a new space.
 
 This is a port of **[rozium/herdr-agent-search](https://github.com/rozium/herdr-agent-search)**
 (MIT, by rozium, based on commit `6343814`). The UI (`mod/main.js`, `mod/mod.json`) is the
-original. The transcript search, which was `search.py` (Python plus ripgrep), is now one native
+original, plus the History section. The transcript search, which was `search.py` (Python plus ripgrep), is now one native
 binary, `agent-search`, written in Rust.
 
 ![search](docs/search.png)
+
+### History: closed Claude Code sessions
+
+Below the live agents, the popup lists **History**: closed Claude Code sessions on the Mac that
+runs the Herdr app whose transcript holds the query. Each row shows the project folder, the session
+title, the hit count, how long ago the session was last written, and the newest matching message.
+Enter (or a click) opens a **new space** named after the project folder, in the session's original
+folder, running `claude --resume <session-id>`. The command is the `run` argv that Herdr's
+`knownAgents()` reports for Claude Code (falls back to `claude`), plus `--resume <id>`. Claude finds
+a session by the folder it was started in, so a session whose folder was deleted shows
+"folder no longer exists" and is not started.
+
+- Only top-level transcripts count: `~/.claude/projects/<project>/<session>.jsonl`. Sub-agent
+  transcripts (`<session>/subagents/...`) and other nested files are skipped.
+- Sessions that are still running are left out: those of live Herdr agents, and those listed in
+  `~/.claude/sessions/<pid>.json` with a live pid.
+- Matching is the same as for live Claude agents (same prefilter, same record fields, same counts
+  and snippets).
+- Title: the newest `custom-title` record, else the newest `ai-title`, else an old-style `summary`,
+  else the first message the person typed (80 characters), else the start of the session id. Title
+  records are read from at most the last 2 MiB and the first 1 MiB of the transcript.
+- Guardrails: transcripts are read newest first, in 1 MiB chunks, on their own thread pool, at the
+  same time as the live search. The search stops when the newest 50 matching sessions are known,
+  or after 1.5 s from start. If time runs out, the output has the sessions found so far (the newest
+  ones) and `"history_partial": true`, and the popup says so.
+- Codex, OpenCode and other machines have no history search.
+
+History items in the JSON output:
+
+```json
+"history": [{"session_id": "…", "cwd": "/Users/me/work/app", "project": "app",
+             "title": "Fix login bug", "mtime_ms": 1766000000000, "count": 3,
+             "snippets": [{"role": "you", "text": "…", "ts": "2026-12-18T01:02:03.000Z"}],
+             "folder_exists": true}],
+"history_partial": false
+```
+
+Real data (Apple M5 Pro, 939 sessions, 2.0 GB, `--history-only`, warm cache): rare word 0.19 to
+0.34 s with no match (every transcript read); common word 0.08 s and a 2-character query 0.12 s
+(50 newest found early); peak RSS 54 to 90 MB. With a cold cache the 1.5 s budget ends the rare-word
+scan with `history_partial: true`.
 
 ## Layout
 
@@ -67,7 +109,8 @@ last keystroke, queries of 2+ characters). The binary:
 3. searches the local agents' transcripts (`~/.claude/projects`, the Codex state DB and rollouts,
    the OpenCode DB) in parallel;
 4. for each other machine, runs the search there (see below);
-5. prints one JSON object: `{"results": [...], "skipped": [...], "unreachable": [...]}`.
+5. at the same time, searches the closed Claude sessions of this machine (see History above);
+6. prints one JSON object: `{"results": [...], "skipped": [...], "unreachable": [...], "history": [...], "history_partial": false}`.
 
 ### Remote search
 
@@ -107,7 +150,19 @@ Each keystroke can start a new search. To stop old full scans from stacking up:
   result of a superseded search and never retries it.
 
 Other flags: `--version`, and `--agents <query> <agents-json>` (the remote entry point, which does
-not call hc).
+not call hc and has no history).
+
+History flags, placed before the query (each counts as a flag only when a query follows it, so
+`agent-search --supersede --no-history` searches for the text `--no-history`):
+
+| Flag | Effect |
+|---|---|
+| `--no-history` | no history search; the output has no `history` keys (same bytes as before) |
+| `--history-only` | only the history search (no hc, no live agents), for tests and timing |
+| `--history-max N` | return at most N sessions (default 50) |
+| `--history-budget-ms N` | time allowed for the history scan, from process start (default 1500) |
+
+A superseded or cancelled search dies by its signal at once, history threads included.
 
 ## Benchmarks
 
